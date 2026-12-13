@@ -7,9 +7,10 @@ use crate::events::{
 };
 use crate::merge;
 use crate::models::{
-    AppConfig, AuthRequest, BatchSummary, CommitMessageRequest, ConflictData, OutcomeKind,
-    Progress, RecoveryHint, RepoConfig, RepoStatus, RestoreItem, SafeError,
+    slug_id, unique_id, AppConfig, AuthRequest, BatchSummary, CommitMessageRequest, ConflictData,
+    OutcomeKind, Progress, RecoveryHint, RepoConfig, RepoStatus, RestoreItem, SafeError,
 };
+use crate::scan;
 use crate::theme;
 use crossbeam_channel::{Receiver, Sender};
 use egui::{
@@ -53,6 +54,8 @@ pub struct GitManagerApp {
     ai_key_input: String,
     /// 仓库新增 / 编辑表单；None 表示未打开。
     repo_form: Option<RepoForm>,
+    /// 根目录扫描结果；None 表示未扫描或已关闭。
+    scan: Option<ScanPanel>,
     /// 待确认删除的仓库下标（只删配置，不动磁盘）。
     confirm_delete: Option<usize>,
     notice: Option<String>,
@@ -209,6 +212,7 @@ impl GitManagerApp {
             page: Page::Overview,
             settings_tab: SettingsTab::Repos,
             repo_form: None,
+            scan: None,
             confirm_delete: None,
             config_text,
             ai_key_input: String::new(),
@@ -219,6 +223,262 @@ impl GitManagerApp {
 
     fn cmd(&self, command: WorkerCommand) {
         let _ = self.cmd_tx.send(command);
+    }
+
+    // ---- 根目录扫描 ----
+
+    /// 在「仓库表为空 + 根目录可用」时自动扫描一次，结果只弹窗、不落盘。
+    /// 不覆盖 notice——配置读取失败的分支也会走到这里，那里的错误提示更重要。
+    fn auto_scan(&mut self) {
+        if self.scan.is_some() || !self.config.repos.is_empty() {
+            return;
+        }
+        let root = self.config.root_path.trim();
+        if root.is_empty() {
+            return;
+        }
+        let root = PathBuf::from(root);
+        if !root.is_dir() {
+            return;
+        }
+        if let Ok(report) = scan::scan(&root, &self.config, scan::DEFAULT_MAX_DEPTH) {
+            if report.importable_count() > 0 {
+                self.scan = Some(ScanPanel::new(report));
+            }
+        }
+    }
+
+    /// 用户主动触发扫描：失败原因直接进提示条，成功则弹结果窗。
+    fn run_scan(&mut self) {
+        let root_text = self.config.root_path.trim().to_string();
+        if root_text.is_empty() {
+            self.notice = Some("请先在「常规」里填写仓库根目录".into());
+            return;
+        }
+        let root = PathBuf::from(&root_text);
+        match scan::scan(&root, &self.config, scan::DEFAULT_MAX_DEPTH) {
+            Ok(report) => {
+                if report.items.is_empty() {
+                    self.notice = Some(format!("{} 下没有发现 Git 仓库", root_text));
+                    return;
+                }
+                let importable = report.importable_count();
+                let skipped = report.skipped_count();
+                self.notice = Some(format!(
+                    "扫描完成：{} 个 Git 仓库，{} 个可导入{}",
+                    report.items.len(),
+                    importable,
+                    if skipped > 0 {
+                        format!("，{} 个被跳过（见弹窗原因）", skipped)
+                    } else {
+                        String::new()
+                    }
+                ));
+                self.scan = Some(ScanPanel::new(report));
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// 把勾选项追加进配置。先备份再落盘，失败整体回滚，不留半套配置。
+    fn import_scanned(&mut self, panel: &ScanPanel) -> Result<usize, String> {
+        let backup = self.config.repos.clone();
+        let mut added = 0usize;
+        for (checked, item) in panel.checks.iter().zip(&panel.report.items) {
+            if !*checked {
+                continue;
+            }
+            // 用「已追加后的列表」生成 id，一次导入多个同名目录（如 a/api、b/api）
+            // 才能得到 api、api-2 而不是撞 id 导致整份校验失败。
+            let Some(repo) = item.to_repo_config(&self.config.repos) else {
+                continue;
+            };
+            self.config.repos.push(repo);
+            added += 1;
+        }
+        if added == 0 {
+            return Err("没有勾选任何可导入的仓库".into());
+        }
+        match self.persist_config() {
+            Ok(()) => Ok(added),
+            Err(e) => {
+                self.config.repos = backup;
+                Err(e)
+            }
+        }
+    }
+
+    fn show_scan_window(&mut self, ctx: &egui::Context) {
+        // 先取出（take）再用：窗口闭包里要读 self 的配置做导入，直接借用 self.scan
+        // 会和 &mut self 冲突。画完不导入就放回去。
+        let Some(mut panel) = self.scan.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut do_import = false;
+
+        Window::new("根目录扫描结果")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([900.0, 480.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "根目录 {} · 共 {} 个仓库 · {} 个可导入",
+                            panel.report.root.display(),
+                            panel.report.items.len(),
+                            panel.report.importable_count()
+                        ))
+                        .size(theme::FONT_SMALL)
+                        .color(theme::muted()),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "只读探测：不联网、不改动任何工作区。勾选后写入配置，未勾选的保持原样。",
+                    )
+                    .size(theme::FONT_SMALL)
+                    .color(theme::muted()),
+                );
+                ui.add_space(6.0);
+
+                if !panel.report.warnings.is_empty() {
+                    Frame::NONE
+                        .fill(theme::warning_bg())
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            // 警告可能有几十条（深度截断），折叠起来不挤掉主表。
+                            ui.collapsing(format!("扫描提示 ({})", panel.report.warnings.len()), |ui| {
+                                for warning in &panel.report.warnings {
+                                    ui.label(
+                                        RichText::new(warning)
+                                            .size(theme::FONT_SMALL)
+                                            .color(theme::warning()),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+
+                let height = (ui.available_height() - 56.0).max(120.0);
+                ScrollArea::both()
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Grid::new("scan_results")
+                            .striped(true)
+                            .min_col_width(0.0)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                for title in ["导入", "子路径", "状态", "远程地址 / 说明", "分支"] {
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(theme::FONT_SMALL)
+                                            .color(theme::soft()),
+                                    );
+                                }
+                                ui.end_row();
+
+                                for (index, item) in panel.report.items.iter().enumerate() {
+                                    let importable = item.status.can_import();
+                                    let mut checked =
+                                        panel.checks.get(index).copied().unwrap_or(false);
+                                    // 不可导入的行禁用勾选框：允许勾选却拒绝导入是最糟的反馈。
+                                    if ui
+                                        .add_enabled(importable, egui::Checkbox::without_text(&mut checked))
+                                        .changed()
+                                    {
+                                        if let Some(slot) = panel.checks.get_mut(index) {
+                                            *slot = checked;
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(if item.subpath.is_empty() {
+                                            ".".to_string()
+                                        } else {
+                                            item.subpath.clone()
+                                        })
+                                        .monospace()
+                                        .size(theme::FONT_SMALL)
+                                        .color(if importable {
+                                            theme::text()
+                                        } else {
+                                            theme::muted()
+                                        }),
+                                    );
+                                    let (fg, bg) = scan_status_colors(item.status);
+                                    badge(ui, item.status.label(), fg, bg);
+                                    ui.vertical(|ui| {
+                                        let url = item
+                                            .remote_url
+                                            .clone()
+                                            .unwrap_or_else(|| "—".to_string());
+                                        ui.label(
+                                            RichText::new(url)
+                                                .size(theme::FONT_SMALL)
+                                                .color(theme::muted()),
+                                        );
+                                        if !item.detail.is_empty() {
+                                            ui.label(
+                                                RichText::new(&item.detail)
+                                                    .size(theme::FONT_SMALL)
+                                                    .color(theme::warning()),
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(
+                                            item.branch.clone().unwrap_or_else(|| "默认".into()),
+                                        )
+                                        .size(theme::FONT_SMALL)
+                                        .color(theme::muted()),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let selected = panel.selected_count();
+                    if primary_button(ui, &format!("导入选中 ({})", selected), selected > 0)
+                        .clicked()
+                    {
+                        do_import = true;
+                    }
+                    if secondary_button(ui, "全选可导入", true).clicked() {
+                        panel.select_all(true);
+                    }
+                    if secondary_button(ui, "全部取消", true).clicked() {
+                        panel.select_all(false);
+                    }
+                    if let Some(error) = &panel.error {
+                        ui.label(
+                            RichText::new(error)
+                                .size(theme::FONT_SMALL)
+                                .color(theme::danger()),
+                        );
+                    }
+                });
+            });
+
+        if do_import {
+            match self.import_scanned(&panel) {
+                Ok(0) => panel.error = Some("没有勾选任何可导入的仓库".into()),
+                Ok(n) => {
+                    self.notice = Some(format!("已导入 {} 个仓库，配置已保存并重新加载", n));
+                    return; // 导入成功后关闭窗口
+                }
+                Err(e) => panel.error = Some(e),
+            }
+        }
+        if open {
+            self.scan = Some(panel);
+        }
     }
 
     fn reply(&self, reply: WorkerReply) {
@@ -382,6 +642,13 @@ impl GitManagerApp {
 
 impl eframe::App for GitManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 配置文件被外部改动（或首帧前读取失败）时，让界面配色与配置保持一致。
+        // 只在启动/重载后发生一次，不会每帧 set_visuals。
+        let wanted = theme::Mode::parse(&self.config.ui.theme);
+        if theme::mode() != wanted {
+            theme::apply(ctx, wanted);
+        }
+
         self.drain_events(ctx);
 
         // 定时本地状态刷新：只发 Refresh（本地 git 状态），绝不隐式 Fetch 网络。
@@ -406,17 +673,18 @@ impl eframe::App for GitManagerApp {
             && self.ai_send.is_none();
         let toolbar_progress = self.progress.clone();
         let mut toolbar_cmds: Vec<WorkerCommand> = Vec::new();
+        let mut theme_toggle: Option<theme::Mode> = None;
         egui::TopBottomPanel::top("toolbar")
             .frame(
                 Frame::NONE
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Git 多仓库管理").size(15.0).strong());
+                    ui.label(RichText::new("Git 多仓库管理").size(theme::FONT_HEADING).strong());
                     if self.page == Page::Settings {
-                        ui.label(RichText::new("· 设置").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("· 设置").size(theme::FONT_SMALL).color(theme::muted()));
                     }
                     ui.add_space(12.0);
 
@@ -473,6 +741,12 @@ impl eframe::App for GitManagerApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // 外观切换放在最右：两个页面都能用，不用进设置页找。
+                        // 点一下只改内存配置，落盘在面板关闭后统一做一次。
+                        if secondary_button(ui, theme::mode().switch_label(), true).clicked() {
+                            theme_toggle = Some(theme::mode().toggled());
+                        }
+                        ui.separator();
                         if self.page == Page::Overview {
                             if secondary_button(ui, "设置", true).clicked() {
                                 self.page = Page::Settings;
@@ -502,8 +776,8 @@ impl eframe::App for GitManagerApp {
                                     p.done,
                                     p.total
                                 ))
-                                .size(12.0)
-                                .color(theme::PRIMARY),
+                                .size(theme::FONT_SMALL)
+                                .color(theme::primary()),
                             );
                         }
                     });
@@ -511,6 +785,17 @@ impl eframe::App for GitManagerApp {
             });
         for command in toolbar_cmds {
             self.cmd(command);
+        }
+
+        // 切换外观：先画（apply 只改 Style/Visuals，同一帧生效），再写回配置。
+        // 落盘失败（例如 root_path 为空导致校验不过）只提示，不回滚——用户的
+        // 视觉选择立刻生效，比"点了没反应"更合理。
+        if let Some(next) = theme_toggle {
+            theme::apply(ctx, next);
+            self.config.ui.theme = next.as_str().to_string();
+            if let Err(e) = self.write_config_only() {
+                self.notice = Some(format!("外观已切换，但未能写入配置: {}", e));
+            }
         }
 
         // 在闭包外把列表数据算成拥有所有权的纯数据：
@@ -605,15 +890,15 @@ impl eframe::App for GitManagerApp {
                 .default_height(140.0)
                 .frame(
                     Frame::NONE
-                        .fill(theme::SURFACE)
+                        .fill(theme::surface())
                         .inner_margin(Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("操作日志（已脱敏）")
-                                .size(12.0)
-                                .color(theme::MUTED),
+                                .size(theme::FONT_SMALL)
+                                .color(theme::muted()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if secondary_button(ui, "清空", !self.logs.is_empty()).clicked() {
@@ -626,7 +911,7 @@ impl eframe::App for GitManagerApp {
                             ui.label(
                                 RichText::new(line)
                                     .monospace()
-                                    .size(12.0)
+                                    .size(theme::FONT_SMALL)
                                     .color(log_color(line)),
                             );
                         }
@@ -639,7 +924,7 @@ impl eframe::App for GitManagerApp {
             egui::SidePanel::left("settings_nav")
                 .frame(
                     Frame::NONE
-                        .fill(theme::SURFACE)
+                        .fill(theme::surface())
                         .inner_margin(Margin::symmetric(10, 10)),
                 )
                 .exact_width(152.0)
@@ -648,7 +933,7 @@ impl eframe::App for GitManagerApp {
             egui::CentralPanel::default()
                 .frame(
                     Frame::NONE
-                        .fill(theme::BG)
+                        .fill(theme::bg())
                         .inner_margin(Margin::symmetric(14, 10)),
                 )
                 .show(ctx, |ui| self.ui_settings_body(ui));
@@ -656,7 +941,7 @@ impl eframe::App for GitManagerApp {
             egui::CentralPanel::default()
                 .frame(
                     Frame::NONE
-                        .fill(theme::BG)
+                        .fill(theme::bg())
                         .inner_margin(Margin::symmetric(12, 8)),
                 )
                 .show(ctx, |ui| {
@@ -665,7 +950,7 @@ impl eframe::App for GitManagerApp {
                     }
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("筛选").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("筛选").size(theme::FONT_SMALL).color(theme::muted()));
                         ui.add(
                             TextEdit::singleline(&mut self.filter)
                                 .hint_text("名称 / 标签 / 分支 / 路径")
@@ -681,17 +966,17 @@ impl eframe::App for GitManagerApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("配置文件 {}", config_path_text))
-                                    .size(12.0)
-                                    .color(theme::MUTED),
+                                    .size(theme::FONT_SMALL)
+                                    .color(theme::muted()),
                             );
                         });
                     });
 
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        count_chip(ui, "全部", total_repos, theme::TEXT);
-                        count_chip(ui, "启用", enabled_repos, theme::SUCCESS);
-                        count_chip(ui, "异常", problem_count, theme::WARNING);
+                        count_chip(ui, "全部", total_repos, theme::text());
+                        count_chip(ui, "启用", enabled_repos, theme::success());
+                        count_chip(ui, "异常", problem_count, theme::warning());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some(summary) = &summary {
                                 ui.label(
@@ -704,8 +989,8 @@ impl eframe::App for GitManagerApp {
                                         summary.cancelled,
                                         summary.skipped
                                     ))
-                                    .size(12.0)
-                                    .color(theme::MUTED),
+                                    .size(theme::FONT_SMALL)
+                                    .color(theme::muted()),
                                 );
                             }
                         });
@@ -714,8 +999,8 @@ impl eframe::App for GitManagerApp {
                     if !recovery.is_empty() {
                         ui.collapsing(
                             RichText::new(format!("启动恢复提示 ({})", recovery.len()))
-                                .size(12.0)
-                                .color(theme::WARNING),
+                                .size(theme::FONT_SMALL)
+                                .color(theme::warning()),
                             |ui| {
                                 for hint in &recovery {
                                     ui.horizontal(|ui| {
@@ -725,29 +1010,30 @@ impl eframe::App for GitManagerApp {
                                                 "{} / {}",
                                                 hint.operation, hint.state
                                             ))
-                                            .size(12.0)
-                                            .color(theme::MUTED),
+                                            .size(theme::FONT_SMALL)
+                                            .color(theme::muted()),
                                         );
                                     });
-                                    ui.label(RichText::new(&hint.hint).size(12.0));
+                                    ui.label(RichText::new(&hint.hint).size(theme::FONT_SMALL));
                                 }
                                 ui.label(
                                     RichText::new(
                                         "本工具不会自动 abort/reset/clean，请勿盲目重复执行破坏性操作。",
                                     )
-                                    .size(12.0)
-                                    .color(theme::DANGER),
+                                    .size(theme::FONT_SMALL)
+                                    .color(theme::danger()),
                                 );
                             },
                         );
                     }
 
                     ui.add_space(4.0);
-                    ScrollArea::vertical().show(ui, |ui| {
+                    // 字号调大后 8 列在窄窗口放不下，横竖都允许滚动，别把列挤扁。
+                    ScrollArea::both().auto_shrink([false, true]).show(ui, |ui| {
                         Grid::new("repositories")
                             .striped(true)
                             .min_col_width(0.0)
-                            .spacing([10.0, 6.0])
+                            .spacing([12.0, 8.0])
                             .show(ui, |ui| {
                                 for title in [
                                     "选择",
@@ -760,7 +1046,7 @@ impl eframe::App for GitManagerApp {
                                     "本地路径",
                                 ] {
                                     ui.label(
-                                        RichText::new(title).size(12.0).color(theme::SOFT),
+                                        RichText::new(title).size(theme::FONT_SMALL).color(theme::soft()),
                                     );
                                 }
                                 ui.end_row();
@@ -771,27 +1057,27 @@ impl eframe::App for GitManagerApp {
                                         selection_changes.push((row.id.clone(), checked));
                                     }
                                     ui.label(&row.label);
-                                    ui.label(RichText::new(&row.branch).size(12.0));
+                                    ui.label(RichText::new(&row.branch).size(theme::FONT_SMALL));
                                     ui.label(
                                         RichText::new(format!("↑{} ↓{}", row.ahead, row.behind))
-                                            .size(12.0)
+                                            .size(theme::FONT_SMALL)
                                             .monospace()
-                                            .color(theme::MUTED),
+                                            .color(theme::muted()),
                                     );
-                                    ui.label(RichText::new(&row.changes).size(12.0).monospace());
+                                    ui.label(RichText::new(&row.changes).size(theme::FONT_SMALL).monospace());
                                     badge(ui, &row.badge_text, row.badge_fg, row.badge_bg);
                                     ui.label(
-                                        RichText::new(&row.fetch).size(12.0).color(theme::MUTED),
+                                        RichText::new(&row.fetch).size(theme::FONT_SMALL).color(theme::muted()),
                                     );
                                     ui.label(
-                                        RichText::new(&row.path).size(12.0).color(theme::MUTED),
+                                        RichText::new(&row.path).size(theme::FONT_SMALL).color(theme::muted()),
                                     );
                                     ui.end_row();
 
                                     if let Some(sub) = &row.sub {
                                         ui.label("");
                                         ui.label(
-                                            RichText::new(sub).size(12.0).color(theme::MUTED),
+                                            RichText::new(sub).size(theme::FONT_SMALL).color(theme::muted()),
                                         );
                                         for _ in 0..6 {
                                             ui.label("");
@@ -806,15 +1092,15 @@ impl eframe::App for GitManagerApp {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("配置里还没有仓库")
-                                        .size(13.0)
-                                        .color(theme::TEXT),
+                                        .size(theme::FONT_BODY)
+                                        .color(theme::text()),
                                 );
                                 ui.label(
                                     RichText::new(
                                         "打开「仓库管理」新增：填名称、仓库地址、本地文件夹即可，文件夹不存在会自动创建。",
                                     )
-                                    .size(12.0)
-                                    .color(theme::MUTED),
+                                    .size(theme::FONT_SMALL)
+                                    .color(theme::muted()),
                                 );
                                 if primary_button(ui, "打开仓库管理", true).clicked() {
                                     self.page = Page::Settings;
@@ -841,6 +1127,7 @@ impl eframe::App for GitManagerApp {
         self.show_ai_send_window(ctx);
         self.show_restore_window(ctx);
         self.show_repo_form_window(ctx);
+        self.show_scan_window(ctx);
     }
 }
 
@@ -916,7 +1203,7 @@ impl GitManagerApp {
             .show(ctx, |ui| {
                 if modal.data.external_only {
                     ui.colored_label(
-                        theme::DANGER,
+                        theme::danger(),
                         format!(
                             "{}，无法进行文本编辑。请使用外部合并工具处理。",
                             modal.data.reason
@@ -1107,12 +1394,12 @@ impl GitManagerApp {
                 ));
                 if modal.redacted {
                     ui.colored_label(
-                        theme::WARNING,
+                        theme::warning(),
                         "检测到疑似凭证并已脱敏；脱敏为启发式，不保证覆盖全部秘密。",
                     );
                 }
                 ui.colored_label(
-                    theme::MUTED,
+                    theme::muted(),
                     "日志不会记录 diff、API Key 或 Authorization。",
                 );
                 ui.horizontal(|ui| {
@@ -1156,7 +1443,7 @@ impl GitManagerApp {
                             }
                         });
                         ui.label(&item.path);
-                        ui.colored_label(theme::MUTED, &item.detail);
+                        ui.colored_label(theme::muted(), &item.detail);
                         ui.separator();
                     }
                 });
@@ -1176,7 +1463,7 @@ impl GitManagerApp {
 
     /// 左侧分区导航。校验结果就地显示，避免用户切到「高级」才知道配置坏了。
     fn ui_settings_nav(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("管理").size(12.0).color(theme::SOFT));
+        ui.label(RichText::new("管理").size(theme::FONT_SMALL).color(theme::soft()));
         ui.add_space(4.0);
 
         let tabs = [
@@ -1193,11 +1480,11 @@ impl GitManagerApp {
             // 选中项底色是 PRIMARY_DIM（暗蓝），主色原样画上去只有 4.6:1；
             // 提一档才和未选中项的正文白字拉开但同样清楚。
             let color = if selected {
-                theme::on_dark(theme::PRIMARY)
+                theme::on_tint(theme::primary())
             } else {
-                theme::TEXT
+                theme::text()
             };
-            let text = RichText::new(label).size(13.0).color(color);
+            let text = RichText::new(label).size(theme::FONT_BODY).color(color);
             if ui
                 .add_sized(
                     [132.0, 26.0],
@@ -1212,23 +1499,23 @@ impl GitManagerApp {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(RichText::new("状态").size(12.0).color(theme::SOFT));
+        ui.label(RichText::new("状态").size(theme::FONT_SMALL).color(theme::soft()));
         let validation = config::validate(&self.config);
         if validation.ok() {
-            ui.label(RichText::new("配置校验通过").size(12.0).color(theme::SUCCESS));
+            ui.label(RichText::new("配置校验通过").size(theme::FONT_SMALL).color(theme::success()));
         } else {
             ui.label(
                 RichText::new(format!("{} 项配置错误", validation.errors.len()))
-                    .size(12.0)
-                    .color(theme::DANGER),
+                    .size(theme::FONT_SMALL)
+                    .color(theme::danger()),
             );
         }
         ui.add_space(4.0);
-        ui.label(RichText::new("根目录").size(12.0).color(theme::SOFT));
+        ui.label(RichText::new("根目录").size(theme::FONT_SMALL).color(theme::soft()));
         ui.label(
             RichText::new(&self.config.root_path)
-                .size(12.0)
-                .color(theme::MUTED),
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
         );
     }
 
@@ -1252,16 +1539,20 @@ impl GitManagerApp {
 
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("仓库管理").size(14.0).strong());
+                ui.label(RichText::new("仓库管理").size(theme::FONT_HEADING).strong());
                 ui.label(
                     RichText::new(format!("根目录 {}", self.config.root_path))
-                        .size(12.0)
-                        .color(theme::MUTED),
+                        .size(theme::FONT_SMALL)
+                        .color(theme::muted()),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_button(ui, "新增仓库", true).clicked() {
                     actions.push(RepoListAction::New);
+                }
+                // 已有仓库的人第一次进场，用的是这个按钮而不是逐个「新增仓库」。
+                if secondary_button(ui, "扫描根目录", true).clicked() {
+                    actions.push(RepoListAction::Scan);
                 }
             });
         });
@@ -1269,17 +1560,21 @@ impl GitManagerApp {
             RichText::new(
                 "本地文件夹填相对路径＝根目录下的多级子目录（如 team/api）；填绝对路径（如 D:/repos/api）则原样使用。目录不存在会自动创建。",
             )
-            .size(12.0)
-            .color(theme::MUTED),
+            .size(theme::FONT_SMALL)
+            .color(theme::muted()),
         );
         ui.add_space(6.0);
 
         let table_height = (ui.available_height() - 44.0).max(120.0);
-        ScrollArea::vertical().max_height(table_height).show(ui, |ui| {
-            Grid::new("repo_settings")
-                .striped(true)
-                .min_col_width(0.0)
-                .spacing([10.0, 6.0])
+        // 同上：字号变大后「本地文件夹」「标签」容易顶到右边界，允许横向滚动。
+        ScrollArea::both()
+            .auto_shrink([false, true])
+            .max_height(table_height)
+            .show(ui, |ui| {
+                Grid::new("repo_settings")
+                    .striped(true)
+                    .min_col_width(0.0)
+                    .spacing([12.0, 8.0])
                 .show(ui, |ui| {
                     for title in [
                         "启用",
@@ -1289,7 +1584,7 @@ impl GitManagerApp {
                         "标签",
                         "操作",
                     ] {
-                        ui.label(RichText::new(title).size(12.0).color(theme::SOFT));
+                        ui.label(RichText::new(title).size(theme::FONT_SMALL).color(theme::soft()));
                     }
                     ui.end_row();
 
@@ -1300,17 +1595,17 @@ impl GitManagerApp {
                         }
                         ui.vertical(|ui| {
                             let color = if repo.enabled {
-                                theme::TEXT
+                                theme::text()
                             } else {
-                                theme::MUTED
+                                theme::muted()
                             };
-                            ui.label(RichText::new(repo.label()).size(13.0).color(color));
+                            ui.label(RichText::new(repo.label()).size(theme::FONT_BODY).color(color));
                             ui.label(
-                                RichText::new(&repo.remote_url).size(12.0).color(theme::MUTED),
+                                RichText::new(&repo.remote_url).size(theme::FONT_SMALL).color(theme::muted()),
                             );
                         });
                         ui.label(
-                            RichText::new(repo.branch()).size(12.0).color(theme::MUTED),
+                            RichText::new(repo.branch()).size(theme::FONT_SMALL).color(theme::muted()),
                         );
                         let path = self.config.repo_path(repo).to_string_lossy().to_string();
                         ui.vertical(|ui| {
@@ -1322,11 +1617,11 @@ impl GitManagerApp {
                                     "根目录 + 子路径"
                                 },
                             );
-                            ui.label(RichText::new(&path).size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new(&path).size(theme::FONT_SMALL).color(theme::muted()));
                         });
                         ui.horizontal(|ui| {
                             if repo.tags.is_empty() {
-                                ui.label(RichText::new("—").size(12.0).color(theme::MUTED));
+                                ui.label(RichText::new("—").size(theme::FONT_SMALL).color(theme::muted()));
                             }
                             for tag in &repo.tags {
                                 chip(ui, tag);
@@ -1337,7 +1632,7 @@ impl GitManagerApp {
                                 actions.push(RepoListAction::Edit(index));
                             }
                             if ui
-                                .link(RichText::new("删除").color(theme::DANGER))
+                                .link(RichText::new("删除").color(theme::danger()))
                                 .clicked()
                             {
                                 actions.push(RepoListAction::Delete(index));
@@ -1352,7 +1647,7 @@ impl GitManagerApp {
             if let Some(repo) = self.config.repos.get(index) {
                 let name = repo.label().to_string();
                 Frame::NONE
-                    .fill(theme::DANGER_BG)
+                    .fill(theme::danger_bg())
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -1362,8 +1657,8 @@ impl GitManagerApp {
                                     "确认从配置里删除「{}」？磁盘目录不动。",
                                     name
                                 ))
-                                .size(12.0)
-                                .color(theme::on_dark(theme::DANGER)),
+                                .size(theme::FONT_SMALL)
+                                .color(theme::on_tint(theme::danger())),
                             );
                             if danger_button(ui, "确认删除", true).clicked() {
                                 actions.push(RepoListAction::DeleteConfirmed(index));
@@ -1381,8 +1676,8 @@ impl GitManagerApp {
                     self.config.repos.len(),
                     self.config.repos.iter().filter(|r| r.enabled).count()
                 ))
-                .size(12.0)
-                .color(theme::MUTED),
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
             );
         }
 
@@ -1399,6 +1694,7 @@ impl GitManagerApp {
                 RepoListAction::New => {
                     self.repo_form = Some(RepoForm::empty());
                 }
+                RepoListAction::Scan => self.run_scan(),
                 RepoListAction::Edit(index) => {
                     if let Some(repo) = self.config.repos.get(index) {
                         self.repo_form = Some(RepoForm::from_repo(index, repo));
@@ -1415,11 +1711,11 @@ impl GitManagerApp {
     }
 
     fn ui_tab_general(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("常规设置").size(14.0).strong());
+        ui.label(RichText::new("常规设置").size(theme::FONT_HEADING).strong());
         ui.label(
-            RichText::new("未点「保存并应用」前不会生效：工作线程仍按旧配置运行。")
-                .size(12.0)
-                .color(theme::MUTED),
+            RichText::new("未点「保存并应用」前不会生效：工作线程仍按旧配置运行。外观除外，切换即生效。")
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
         );
         ui.add_space(8.0);
 
@@ -1439,6 +1735,15 @@ impl GitManagerApp {
                         .range(0..=3600)
                         .speed(1.0),
                 );
+                ui.end_row();
+
+                ui.label("外观");
+                ComboBox::from_id_salt("theme_mode")
+                    .selected_text(theme::Mode::parse(&self.config.ui.theme).label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.config.ui.theme, "dark".to_string(), "黑夜");
+                        ui.selectable_value(&mut self.config.ui.theme, "light".to_string(), "白天");
+                    });
                 ui.end_row();
 
                 ui.label("拉取策略");
@@ -1484,7 +1789,16 @@ impl GitManagerApp {
         ui.horizontal(|ui| {
             if primary_button(ui, "保存并应用", true).clicked() {
                 match self.persist_config() {
-                    Ok(()) => self.notice = Some("配置已校验、保存并重新加载".into()),
+                    Ok(()) => {
+                        // 刚指定根目录、仓库表还是空的：此时自动扫一次，省掉用户再点
+                        // 「扫描根目录」。已有仓库时不打扰。
+                        self.auto_scan();
+                        self.notice = Some(if self.scan.is_some() {
+                            "配置已保存。根目录下发现已有仓库，请确认要导入哪些。".into()
+                        } else {
+                            "配置已校验、保存并重新加载".into()
+                        });
+                    }
                     Err(e) => self.notice = Some(e),
                 }
             }
@@ -1496,16 +1810,16 @@ impl GitManagerApp {
 
     /// 认证 Profile 只读展示：编辑全部走「高级 · TOML」，避免两套写入路径互相覆盖。
     fn ui_tab_auth(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("认证 Profile").size(14.0).strong());
+        ui.label(RichText::new("认证 Profile").size(theme::FONT_HEADING).strong());
         ui.label(
             RichText::new("密码 / PAT / 私钥内容不写入配置；此处只读，新增或修改请到「高级 · TOML」。")
-                .size(12.0)
-                .color(theme::MUTED),
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
         );
         ui.add_space(8.0);
 
         if self.config.auth.profiles.is_empty() {
-            ui.label(RichText::new("还没有认证 Profile。").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("还没有认证 Profile。").size(theme::FONT_SMALL).color(theme::muted()));
             if secondary_button(ui, "去 TOML 添加", true).clicked() {
                 self.settings_tab = SettingsTab::Advanced;
             }
@@ -1518,20 +1832,20 @@ impl GitManagerApp {
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     for title in ["Profile", "host", "protocol", "凭证类型", "用户名"] {
-                        ui.label(RichText::new(title).size(12.0).color(theme::SOFT));
+                        ui.label(RichText::new(title).size(theme::FONT_SMALL).color(theme::soft()));
                     }
                     ui.end_row();
                     for profile in &self.config.auth.profiles {
-                        ui.label(RichText::new(&profile.id).size(13.0));
-                        ui.label(RichText::new(&profile.host).size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new(&profile.id).size(theme::FONT_BODY));
+                        ui.label(RichText::new(&profile.host).size(theme::FONT_SMALL).color(theme::muted()));
                         ui.label(
-                            RichText::new(&profile.protocol).size(12.0).color(theme::MUTED),
+                            RichText::new(&profile.protocol).size(theme::FONT_SMALL).color(theme::muted()),
                         );
                         chip(ui, &profile.credential_kind);
                         ui.label(
                             RichText::new(profile.username.clone().unwrap_or_else(|| "—".into()))
-                                .size(12.0)
-                                .color(theme::MUTED),
+                                .size(theme::FONT_SMALL)
+                                .color(theme::muted()),
                         );
                         ui.end_row();
                     }
@@ -1540,11 +1854,11 @@ impl GitManagerApp {
     }
 
     fn ui_tab_advanced(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("高级 · TOML 原文本").size(14.0).strong());
+        ui.label(RichText::new("高级 · TOML 原文本").size(theme::FONT_HEADING).strong());
         ui.label(
             RichText::new("表单覆盖不到的字段在这里改；保存前走同一套校验，不通过不落盘。密码 / Token / API Key 不写在这里。")
-                .size(12.0)
-                .color(theme::MUTED),
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
         );
         ui.add_space(6.0);
 
@@ -1588,8 +1902,8 @@ impl GitManagerApp {
         ui.separator();
         ui.label(
             RichText::new("AI API Key（存入系统密钥环，不写入配置文件）")
-                .size(12.0)
-                .color(theme::MUTED),
+                .size(theme::FONT_SMALL)
+                .color(theme::muted()),
         );
         ui.horizontal(|ui| {
             ui.add(
@@ -1710,11 +2024,11 @@ impl GitManagerApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("文件夹不存在会自动创建；同名路径已是文件而非目录时直接报错。")
-                        .size(12.0)
-                        .color(theme::MUTED),
+                        .size(theme::FONT_SMALL)
+                        .color(theme::muted()),
                 );
                 if let Some(error) = &form.error {
-                    ui.label(RichText::new(error).size(12.0).color(theme::DANGER));
+                    ui.label(RichText::new(error).size(theme::FONT_SMALL).color(theme::danger()));
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -1837,6 +2151,18 @@ impl GitManagerApp {
         })
     }
 
+    /// 只落盘、不通知工作线程重载：用于外观这类不影响 git 行为的偏好。
+    /// 走 persist_config 会把选中态和状态缓存全清掉——切个主题不该有这种副作用。
+    fn write_config_only(&mut self) -> Result<(), String> {
+        let validation = config::validate(&self.config);
+        if !validation.ok() {
+            return Err(validation.errors.join("；"));
+        }
+        config::save(&self.config_path, &self.config)?;
+        self.config_text = toml::to_string_pretty(&self.config).unwrap_or_default();
+        Ok(())
+    }
+
     /// 校验 → 落盘 → 通知工作线程重载；任何一步失败都不会留下半套状态。
     fn persist_config(&mut self) -> Result<(), String> {
         let validation = config::validate(&self.config);
@@ -1895,6 +2221,8 @@ enum ConflictAction {
 /// 仓库列表里收集到的动作：表格渲染时只记录，渲染结束再改状态，避免借用冲突。
 enum RepoListAction {
     New,
+    /// 扫描 root_path 下已有的仓库并弹结果窗。
+    Scan,
     Edit(usize),
     Delete(usize),
     DeleteConfirmed(usize),
@@ -1956,66 +2284,79 @@ fn split_folder(folder: &str) -> Result<(Option<String>, String), String> {
     Ok((None, folder.replace('\\', "/")))
 }
 
-/// 名称 → 稳定 id。保留 Unicode 字母（中文仓库名可用），其余压缩成单个 `-`。
-fn slug_id(name: &str) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if ch.is_alphanumeric() {
-            out.push(ch);
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
+/// 扫描结果的状态 → 徽章配色。与仓库状态同一套语义：
+/// 绿=可直接用，蓝=已存在无需动作，琥珀=缺东西需补，红=不可用。
+fn scan_status_colors(status: scan::ItemStatus) -> (Color32, Color32) {
+    match status {
+        scan::ItemStatus::Importable => (theme::success(), theme::success_bg()),
+        scan::ItemStatus::Existing => (theme::on_tint(theme::primary()), theme::primary_dim()),
+        scan::ItemStatus::NoRemote | scan::ItemStatus::UnsupportedRemote => {
+            (theme::warning(), theme::warning_bg())
         }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "repo".into()
-    } else {
-        trimmed
+        scan::ItemStatus::Bare | scan::ItemStatus::Unreadable => {
+            (theme::on_tint(theme::danger()), theme::danger_bg())
+        }
+        scan::ItemStatus::RootItself => (theme::muted(), theme::surface_alt()),
     }
 }
 
-/// id 在同一份配置里必须唯一：重复会让状态映射与日志张冠李戴。
-fn unique_id(base: &str, repos: &[RepoConfig]) -> String {
-    if !repos.iter().any(|r| r.id == base) {
-        return base.to_string();
-    }
-    for n in 2..=999 {
-        let candidate = format!("{}-{}", base, n);
-        if !repos.iter().any(|r| r.id == candidate) {
-            return candidate;
-        }
-    }
-    format!("{}-{}", base, repos.len() + 1)
+/// 扫描结果面板：`report` 是不可变结果，`checks` 与 `items` 等长、逐项对应。
+struct ScanPanel {
+    report: scan::ScanReport,
+    checks: Vec<bool>,
+    error: Option<String>,
 }
 
+impl ScanPanel {
+    fn new(report: scan::ScanReport) -> Self {
+        // 默认只勾「可导入」项：不可导入的勾上也没用，用户会以为按钮坏了。
+        let checks = report.items.iter().map(|i| i.status.can_import()).collect();
+        Self {
+            report,
+            checks,
+            error: None,
+        }
+    }
+
+    fn selected_count(&self) -> usize {
+        self.checks
+            .iter()
+            .zip(&self.report.items)
+            .filter(|(checked, item)| **checked && item.status.can_import())
+            .count()
+    }
+
+    fn select_all(&mut self, on: bool) {
+        for (checked, item) in self.checks.iter_mut().zip(&self.report.items) {
+            *checked = on && item.status.can_import();
+        }
+    }
+}
+
+/// 名称 → 稳定 id、id 去重：手工新增与根目录扫描必须用同一套规则，
+/// 因此实现在 `models::{slug_id, unique_id}`，这里直接复用。
 /// 状态 → 徽章（文字, 前景, 底色）。优先级：阻断性状态 > 待办 > 干净。
 fn status_badge(status: &RepoStatus) -> (&'static str, Color32, Color32) {
     if !status.exists || !status.is_git_repository {
-        return ("未克隆", theme::PURPLE, theme::PURPLE_BG);
+        return ("未克隆", theme::purple(), theme::purple_bg());
     }
     if status.conflicted > 0 {
-        return ("需处理冲突", theme::DANGER, theme::DANGER_BG);
+        return ("需处理冲突", theme::danger(), theme::danger_bg());
     }
     if status.operation_state.is_busy() {
-        return ("进行中", theme::PRIMARY, theme::PRIMARY_DIM);
+        return ("进行中", theme::primary(), theme::primary_dim());
     }
     let ahead = status.ahead.unwrap_or(0);
     let behind = status.behind.unwrap_or(0);
     match (ahead > 0, behind > 0) {
-        (true, true) => ("领先/落后", theme::WARNING, theme::WARNING_BG),
-        (true, false) => ("待推送", theme::WARNING, theme::WARNING_BG),
-        (false, true) => ("待拉取", theme::WARNING, theme::WARNING_BG),
+        (true, true) => ("领先/落后", theme::warning(), theme::warning_bg()),
+        (true, false) => ("待推送", theme::warning(), theme::warning_bg()),
+        (false, true) => ("待拉取", theme::warning(), theme::warning_bg()),
         (false, false) => {
             if status.is_dirty {
-                ("未提交", theme::MUTED, theme::SURFACE_ALT)
+                ("未提交", theme::muted(), theme::surface_alt())
             } else {
-                ("已同步", theme::SUCCESS, theme::SUCCESS_BG)
+                ("已同步", theme::success(), theme::success_bg())
             }
         }
     }
@@ -2024,31 +2365,31 @@ fn status_badge(status: &RepoStatus) -> (&'static str, Color32, Color32) {
 /// 日志行按前缀上色：一眼能分清 ok / warn / err，而不是一片同色文字。
 fn log_color(line: &str) -> Color32 {
     if line.starts_with('✘') || line.starts_with("[err") {
-        theme::DANGER
+        theme::danger()
     } else if line.starts_with('⚠') || line.starts_with("[warn") {
-        theme::WARNING
+        theme::warning()
     } else if line.starts_with('✔') || line.starts_with("[ok") {
-        theme::SUCCESS
+        theme::success()
     } else {
-        theme::TEXT
+        theme::text()
     }
 }
 
 fn notice_bar(ui: &mut egui::Ui, text: &str) {
     Frame::NONE
-        .fill(theme::WARNING_BG)
+        .fill(theme::warning_bg())
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 7))
         // 加一圈描边：暗底 + 亮字之外再给个边界，长提示才不像"页面里的脏块"。
-        .stroke(Stroke::new(1.0_f32, theme::WARNING.gamma_multiply(0.4)))
+        .stroke(Stroke::new(1.0_f32, theme::warning().gamma_multiply(0.4)))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.5).color(theme::WARNING));
+            ui.label(RichText::new(text).size(theme::FONT_SMALL).color(theme::warning()));
         });
 }
 
 fn count_chip(ui: &mut egui::Ui, label: &str, count: usize, color: Color32) {
-    ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
-    ui.label(RichText::new(count.to_string()).size(12.0).color(color));
+    ui.label(RichText::new(label).size(theme::FONT_SMALL).color(theme::muted()));
+    ui.label(RichText::new(count.to_string()).size(theme::FONT_SMALL).color(color));
     ui.add_space(8.0);
 }
 
@@ -2059,18 +2400,18 @@ fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(theme::on_dark(fg)));
+            ui.label(RichText::new(text).size(theme::FONT_SMALL).color(theme::on_tint(fg)));
         });
 }
 
-/// 中性小标签（标签列、凭证类型）。
+/// 中性小标签（标签列、凭证类型）。比徽章再小一号，避免和状态徽章抢注意力。
 fn chip(ui: &mut egui::Ui, text: &str) {
     Frame::NONE
-        .fill(theme::SURFACE_ALT)
+        .fill(theme::surface_alt())
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(theme::MUTED));
+            ui.label(RichText::new(text).size(theme::FONT_TINY).color(theme::muted()));
         });
 }
 
@@ -2078,8 +2419,8 @@ fn chip(ui: &mut egui::Ui, text: &str) {
 fn primary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
     if enabled {
         ui.add(
-            Button::new(RichText::new(text).color(theme::ON_PRIMARY))
-                .fill(theme::PRIMARY)
+            Button::new(RichText::new(text).color(theme::on_primary()))
+                .fill(theme::primary())
                 .corner_radius(CornerRadius::same(6)),
         )
     } else {
@@ -2093,8 +2434,8 @@ fn secondary_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Respo
 
 /// 危险操作：描红不填充，和主/次操作拉开距离。
 fn danger_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    let fg = if enabled { theme::DANGER } else { theme::MUTED };
-    let border = if enabled { theme::DANGER } else { theme::BORDER };
+    let fg = if enabled { theme::danger() } else { theme::muted() };
+    let border = if enabled { theme::danger() } else { theme::border() };
     ui.add_enabled(
         enabled,
         Button::new(RichText::new(text).color(fg)).stroke(Stroke::new(1.0_f32, border)),

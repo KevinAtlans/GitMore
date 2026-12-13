@@ -1,533 +1,498 @@
-# Git 多仓库管理工具
+# Git 多仓库管理工具 · 使用手册
 
-> 版本 1.0 | 技术栈：Rust + egui + git2 + auth-git2 + keyring + threeway_merge
-> 目标平台：Windows / macOS / Linux
+一个桌面工具，把分散在不同目录、不同托管平台的 Git 仓库放进一张表里：一次看清谁落后、谁有未提交改动、谁要认证，然后批量 Fetch / 快进拉取 / 合并 / 推送。
 
+面向 Windows / macOS / Linux。**不替代命令行 Git**：它只做"多仓库总览 + 批量同步"，复杂操作仍请回终端。
 
-## 1. 项目概述
+---
 
-### 1.1 背景
+## 目录
 
-开发者通常维护多个 Git 仓库，分散在不同目录层级和不同托管平台（GitHub、GitLab、Gitee 等）。日常操作需要逐个进入目录执行 `status`、`pull`、`push`，存在切换上下文开销大、遗漏仓库、冲突时需切换终端或外部编辑器等问题。
+1. [安装与第一次启动](#1-安装与第一次启动)
+2. [界面导览](#2-界面导览)
+3. [添加仓库](#3-添加仓库)
+4. [认证与凭证](#4-认证与凭证)
+5. [日常操作](#5-日常操作)
+6. [冲突处理](#6-冲突处理)
+7. [AI 生成提交信息](#7-ai-生成提交信息)
+8. [设置中心](#8-设置中心)
+9. [配置文件](#9-配置文件)
+10. [日志、恢复与安全边界](#10-日志恢复与安全边界)
+11. [外观与字体](#11-外观与字体)
+12. [常见问题](#12-常见问题)
+- [附录 A：文件与数据位置](#附录-a文件与数据位置)
+- [附录 B：从源码构建](#附录-b从源码构建开发者)
 
-### 1.2 目标
+---
 
-构建一个跨平台桌面工具，实现：
+## 1. 安装与第一次启动
 
-- 单界面总览所有仓库的同步状态
-- 批量串行拉取/推送
-- 自动三路合并，冲突时提供类 IDEA 的可视化逐块对比界面
-- 认证凭证按域名预置、系统密钥环加密存储、缺失时弹窗输入
-- AI 根据 staged diff 生成 Conventional Commits 风格的 commit message，失败降级到模板
-- 配置文件驱动，换电脑只改一行 `root_path` 即可重建目录结构并拉取全部仓库
+### 1.1 绿色版，解压即用
 
-### 1.3 非目标
+Windows 包是一个 zip，解压后得到四个文件：
 
-- 不实现 Git 协议本身（复用本机 libgit2 / 系统 credential helper）
-- 不做代码托管平台的 Web UI 替代
-- 不管理 Git 以外的版本控制系统
-
-
-## 2. 技术选型与依据
-
-```toml
-[dependencies]
-eframe = "0.31"                 # egui 框架（立即模式，状态刷新直接）
-git2 = "0.21"                   # libgit2 绑定，进程内认证回调可控
-auth-git2 = "0.5"               # 认证优先级链 + 可自定义 Prompter
-keyring = "3"                   # 三平台系统密钥环统一 API
-threeway_merge = "0.1"          # 三路文本合并，底层复用 libgit2/xdiff
-serde = { version = "1", features = ["derive"] }
-toml = "0.8"                    # 配置读写
-crossbeam-channel = "0.5"       # UI 线程与工作线程通信
-ureq = { version = "2", features = ["json"] }  # 轻量同步 HTTP（AI 请求）
-serde_json = "1"
+```
+git-multi-manager.exe     # 主程序
+config.toml.example       # 配置样例（可删）
+README.md                 # 本手册
+VERSION.txt               # 版本 / commit / 构建时间
 ```
 
-**关键取舍**：
+- **不需要安装 Git**：程序内置 libgit2，不调用 `git.exe`。
+- **不需要安装 VC++ 运行库**：发布包已静态链接 C 运行库。
+- 建议解压到**有写权限的普通目录**（如 `D:\Tools\GitMore`），不要放 `C:\Program Files`：配置与日志默认写在 exe 同级，需要写权限。
 
-| 决策 | 理由 |
+### 1.2 首次运行
+
+1. 双击 `git-multi-manager.exe`。
+2. 首次运行会在 exe 同级生成 `config.toml`，顶部出现一条提示："已创建默认配置，请打开「配置」填写仓库信息"。
+3. 进入 **设置中心 → 常规**，把「仓库根目录」改成你真正放代码的地方（如 `D:\Code`），点 **保存并应用**。
+4. 如果这个根目录下**已经有一批现成的仓库**，程序会立刻自动扫描并弹出「根目录扫描结果」，勾选后点「导入选中」即可，不必逐个手填（详见 3.4）。
+5. 没有现成仓库时，点 **仓库管理 → 新增仓库** 手工添加（见第 3 节）。
+
+默认根目录是当前用户目录（如 `C:\Users\你`），建议一开始就改掉：根目录只是"本地文件夹"的相对基准，改它不会移动任何已有目录。
+
+### 1.3 上次的配置打不开
+
+如果 `config.toml` 被手工改坏（版本不认识、字段类型错），程序**不会覆盖你的文件**，而是直接进入设置中心的「高级 · TOML」，原文就在编辑框里，就地修正后点「校验并保存」。
+
+---
+
+## 2. 界面导览
+
+### 2.1 概览页
+
+| 区域 | 作用 |
 |---|---|
-| `git2` + `auth-git2` 而非命令行 `git` | 命令行凭证提示走终端或 `GIT_ASKPASS`，进程内难以截获；`git2` 的认证通过回调在进程内同步触发，可直接桥接 egui 弹窗 |
-| 单工作线程串行而非并发 | libgit2 多数数据结构不保证并发安全；`Prompter::prompt_username_password(&mut self)` 签名本身不支持并发回调 |
-| `ureq` 而非 `tokio` + `reqwest` | AI 请求在批量场景本就低并发，同步 HTTP 足够，省去 async runtime 复杂度和二进制体积 |
-| `keyring` 而非自研加密文件 | 密钥由操作系统管理，避免“密钥存哪里”的自举难题；三平台统一 API |
+| 顶部工具栏 | 批量操作（本地状态 / Fetch / 快进拉取 / 显式合并 / 提交暂存 / 推送）、取消任务、恢复预览 |
+| 顶端右侧 | **白天 / 黑夜**（外观切换）、仓库管理、设置 |
+| 提示条 | 配置读写失败、校验警告等，黄色条，读完即知要不要处理 |
+| 筛选行 | 按名称 / 标签 / 分支 / 路径过滤；「只看异常」只留有问题的仓库 |
+| 计数行 | 全部 / 启用 / 异常 三个数字，快速判断整体状态 |
+| 仓库表 | 每个仓库一行：分支、领先·落后、变更统计、状态徽章、最近 Fetch、本地路径 |
+| 底部日志 | 操作流水，已脱敏；`✔` 绿 = 成功，`⚠` 琥珀 = 警告，`✘` 红 = 失败 |
 
+### 2.2 仓库表各列含义
 
-## 3. 功能需求与痛点分析
+| 列 | 含义 |
+|---|---|
+| 选择 | 勾选参与批量操作；批量按钮后面括号里的数字就是选中数 |
+| 仓库 | 显示名 + id，第二行是远程地址 |
+| 分支 | 当前 HEAD 分支 |
+| 领先 · 落后 | 相对上游的提交差（需先 Fetch 才准；数字来自最近一次 Fetch） |
+| 变更 暂/改/新/删/冲 | 已暂存 / 已修改 / 新文件 / 已删除 / 冲突 的文件数 |
+| 状态 | 徽章：已同步、未提交、待推送、待拉取、领先/落后、需处理冲突、进行中、未克隆 |
+| 最近 Fetch | 上次成功 Fetch 的时间，从未 Fetch 显示「从未」 |
+| 本地路径 | 该仓库实际磁盘路径 |
 
-### 功能一：多仓库统一列表与状态总览
+**徽章颜色**：绿 = 已同步（无需动作）；琥珀 = 有差异（可推送或快进拉取）；红 = 冲突（必须人工处理）；紫 = 未克隆或被认证阻塞；灰 = 未提交 / 禁用。
 
-**需求**：单界面查看所有仓库的 ahead/behind 状态、当前分支、变更文件数。
+### 2.3 设置中心
 
-**痛点**：手动逐个 `cd` + `git status` 的上下文切换开销；某仓库落后远程多个提交却忘记拉取。
+点右上角 **设置** 或 **仓库管理** 进入。左侧四个分区，右侧是内容区；左上「状态」区实时显示配置校验结果和根目录。
 
-**技术**：工作线程定期用 `Repository::statuses()` 采集状态快照，通过 channel 推送给 UI。egui 立即模式每帧重绘，无需手动同步 UI 与数据。
+| 分区 | 内容 |
+|---|---|
+| 仓库 | 仓库列表与增删改（最常用） |
+| 常规设置 | 根目录、刷新间隔、拉取策略、Fetch prune、AI、外观 |
+| 认证 Profile | 只读查看已有 Profile（修改走「高级 · TOML」） |
+| 高级 · TOML | 整份配置文件原文，可编辑、校验、保存、从磁盘重载 |
 
-### 功能二：批量拉取与推送（串行）
+---
 
-**需求**：对选中仓库批量执行 pull/push，进度可见，单仓库失败不影响后续。
+## 3. 添加仓库
 
-**痛点**：重复点击或写脚本的维护成本；并发带来的凭证竞争和线程安全问题。
+进入 **仓库管理 → 新增仓库**，填这几项：
 
-**技术**：单工作线程按顺序处理仓库队列。`is_working` 标志防止重复触发。每个仓库的结果（成功/失败/待认证/冲突）独立记录。
+| 字段 | 说明 |
+|---|---|
+| 名称 | 显示名，可中文；留空会显示 id |
+| 仓库地址 | `git@github.com:org/repo.git` 或 `https://github.com/org/repo.git` |
+| 本地文件夹 | 见下方规则，**一个输入框两种语义** |
+| 分支 | 默认分支，如 `main` |
+| 远程名 | 默认 `origin`，一般不用改 |
+| 认证 Profile | 可选；留空则走默认凭证链（见第 4 节） |
+| 标签 | 逗号分隔，用于筛选，如 `company,backend` |
+| 启用 | 关掉后不参与批量操作，仍在列表里可见 |
 
-### 功能三：认证弹窗与域名级凭证预置
+### 3.1 「本地文件夹」规则
 
-**需求**：同一域名的仓库只输入一次凭证；配置文件中声明域名对应用户名；keyring 有记录时静默通过。
-
-**痛点**：批量操作被反复弹窗打断；手动输入信息量大。
-
-**技术**：`auth-git2` 认证优先级链为 SSH agent → SSH key → credential helper → 预置明文凭证 → Prompter。配置文件中的域名-用户名映射通过 `add_username` 注入，keyring 中的密码通过 `add_plaintext_credentials` 注入。仅当前序全部失败时才触发自定义 `EguiPrompter` 弹窗。
-
-### 功能四：跨平台加密凭证存储
-
-**需求**：密码不落盘明文，不引入自研加密的密钥管理负担。
-
-**痛点**：明文配置泄露风险；自研加密的密钥存放和跨机迁移难题。
-
-**技术**：`keyring` 3.x 底层调用 Windows Credential Manager / macOS Keychain / Linux Secret Service（DBus）。**必须显式启用后端 feature**（`windows-native`、`apple-native`、`linux-native` 或 `sync-secret-service`），否则默认回退内存 mock，重启后凭证丢失。Linux 无 DBus 时降级为内存缓存 + 每次弹窗。
-
-### 功能五：自动三路合并与手动冲突处理
-
-**需求**：能自动合并的静默完成；冲突时提供逐块“接受左/右/手动编辑”的可视化界面。
-
-**痛点**：冲突时切换终端或外部编辑器的中断；手动删除冲突标记易出错。
-
-**技术**：`threeway_merge::merge_strings(base, ours, theirs)` 返回合并结果与冲突计数，行为与 `git merge-file` 一致。`base` 通过 `Repository::merge_base()` 获取共同祖先 commit 后取其 tree 中文件内容。冲突标记为标准 `<<<<<<<` / `=======` / `>>>>>>>`，解析为 `ConflictBlock` 列表映射到 egui 编辑器。
-
-### 功能六：AI 生成 Commit Message（含降级）
-
-**需求**：根据 staged diff 自动生成 Conventional Commits 风格 message；AI 不可用时不阻塞。
-
-**痛点**：手写 message 的认知负担；批量场景风格不一致。
-
-**技术**：`ureq` 同步 POST 到 OpenAI 兼容 API，8 秒超时。diff 超过 `max_diff_bytes` 截断。超时/失败回退模板：`"chore: update N files"` 或按路径生成 `"feat: modify src/..."`。用户可在推送前编辑确认。
-
-### 功能七：配置文件驱动的仓库恢复
-
-**需求**：换电脑后修改 `root_path` 一行，自动创建目录层级并 clone 全部仓库。
-
-**痛点**：手动创建多层目录、逐个 clone 的重复劳动。
-
-**技术**：TOML 记录 `root_path` 与每个仓库的 `remote`、`subpath`、`branch`。恢复时 `std::fs::create_dir_all` 建父目录，复用同一认证器执行 clone，已预置凭证的静默完成。
-
-### 功能八：工作线程与 UI 线程职责隔离
-
-**需求**：Git 操作不冻结界面；避免 libgit2 并发访问。
-
-**痛点**：UI 线程执行耗时操作导致卡死；多线程共享 Git 对象引入未定义行为。
-
-**技术**：单工作线程 + `crossbeam-channel`。`git2::Repository`、`GitAuthenticator`、`EguiPrompter` 全部只存在于工作线程内。冲突处理时工作线程阻塞等待 UI 回传结果，UI 期间正常渲染。
-
-### 功能九：二进制文件冲突降级
-
-**需求**：二进制文件不做文本合并，明确标记需外部工具处理。
-
-**痛点**：二进制内容在文本编辑器中乱码或崩溃；阻塞其他文件合并。
-
-**技术**：检测内容含 `\0` 字节（或扩展名白名单）判定二进制，标记 `BinaryConflict`，不进入三路合并流程，UI 显示文件路径提示手动处理。
-
-### 功能十：AI API Key 存储
-
-**需求**：API Key 不明文写入配置文件。
-
-**痛点**：与 Git 密码同理的泄露风险。
-
-**技术**：与 Git 凭证共用 `keyring`，`Entry::new(SERVICE, "ai:api_key")` 存取。配置文件仅含 endpoint 和 model。
-
-
-## 4. 架构设计
-
-### 4.1 整体架构
-
-```
-┌─────────────────────────────────────────────────────┐
-│  UI 线程 (egui / eframe)                             │
-│  - 仓库列表渲染、认证弹窗、冲突编辑器                  │
-│  - 维护：待认证队列、进度状态、冲突数据                │
-│  - 通过 channel 收发事件，不直接触碰 git2 对象         │
-└──────────────────────┬──────────────────────────────┘
-                       │ event_rx / cmd_tx (crossbeam-channel)
-┌──────────────────────▼──────────────────────────────┐
-│  工作线程（单线程，串行）                              │
-│  - 按队列顺序处理仓库：fetch → merge → diff →        │
-│    AI commit → commit → push                        │
-│  - 认证：EguiPrompter 阻塞等待 UI 回传                │
-│  - 冲突：发送 ConflictData 后阻塞等待解决结果          │
-│  - 独占持有 Repository / GitAuthenticator 实例        │
-└─────────────────────────────────────────────────────┘
-```
-
-### 4.2 线程约束
-
-- 工作线程为**单线程**，所有 Git 操作串行执行
-- `git2::Repository`、`GitAuthenticator`、`EguiPrompter` 不跨线程传递
-- UI 线程不做任何 Git 操作，包括 `repo.status()`
-- `Prompter` 的 `&mut self` 签名与串行模型天然一致，无并发认证问题
-
-### 4.3 事件流
-
-| 方向 | 事件 | 载荷 |
+| 你填的 | 存成 | 实际落在 |
 |---|---|---|
-| 工作→UI | `RepoStatus` | 仓库 id、分支、ahead/behind、变更数 |
-| 工作→UI | `AuthRequired` | 仓库 id、url、domain、认证类型 |
-| 工作→UI | `ConflictData` | 文件路径、冲突块列表、三份内容 |
-| 工作→UI | `Progress` | 当前仓库、阶段、总体进度 |
-| 工作→UI | `RepoResult` | 成功/失败/待认证/冲突、错误信息 |
-| UI→工作 | `AuthResponse` | 凭证或取消 |
-| UI→工作 | `ConflictResolved` | 合并后文本或标记为手动处理 |
-| UI→工作 | `Command` | 拉取/推送/恢复/重试指定仓库 |
+| `team/api`、`web\console` | `subpath`（相对） | `<根目录>\team\api` |
+| `D:/repos/api`、`\\nas\code\api` | `local_path`（绝对） | 原样使用，不受根目录约束 |
 
-### 4.4 界面结构
+- **目录不存在会自动创建**（多级一起建），不必先手动建目录。
+- 想按内容分盘管理：绝对值路径即可，例如公司项目放 `D:/work/...`、个人项目放 `E:/oss/...`。
+- 该路径若已被一个**普通文件**占着，会直接报错并且不落盘。
+- 两个仓库不能指向同一路径，也不能互相嵌套（`a` 与 `a/b` 会互相干扰工作区），这两种都会被校验拦下。
 
-主题为炭黑（`src/theme.rs` 集中管理色板与 `Visuals`，语义色以「需要用户做什么」为准：绿=已同步、琥珀=有差异、红=需处理、紫=被阻塞），界面代码只引用语义常量，不写字面色。
+### 3.2 保存时发生了什么
 
-两个顶层页面：
+按顺序执行，任一步失败都会就地报错、不会留下半套状态：
 
-| 页面 | 内容 |
+```
+校验（路径安全 / 重复 / 嵌套 / 字段合法）→ 创建目录 → 原子写入 config.toml → 通知工作线程重载
+```
+
+### 3.3 删除仓库
+
+只删除配置项，**磁盘目录一律不动**。点「删除」后会出现红色确认条，再点「确认删除」才生效。
+
+### 3.4 已有仓库：扫描根目录自动导入
+
+手上已经有一堆 clone 好的仓库时，不用逐个手填。两种触发方式：
+
+| 触发方式 | 时机 |
 |---|---|
-| 概览 | 工具栏（主操作「本地状态」蓝底，次级操作描边，推送描红）、状态汇总、筛选、仓库表（斑马纹 + 状态徽章 + 路径副行）、底部脱敏日志（按 `[ok]/[warn]/[err]` 上色） |
-| 设置中心 | 左侧分区导航 + 右侧内容：仓库 / 常规设置 / 认证 Profile / 高级 · TOML |
+| 自动 | 仓库表还是空的时，在「常规」里填好根目录并点「保存并应用」，立即扫一次 |
+| 手动 | 仓库管理 → **扫描根目录**，随时重扫（新增了仓库目录后用它补齐） |
 
-仓库管理（独立页面，不再是 TOML 文本框）：
+首次启动不会自动扫：默认根目录是用户目录，深层扫描会翻进 `AppData` 这类工具缓存。只有你**明确指定了根目录并保存**才会触发。
 
-- 列表：启用开关、名称与地址、分支、本地文件夹、标签、编辑 / 删除。
-- 新增 / 编辑表单：名称、仓库地址、本地文件夹、默认分支、远程名、认证 Profile、标签、启用。
-- **本地文件夹一个输入框承担两种语义**：相对路径（如 `team/api`）解析为 `root_path` 下的多级子目录并写入 `subpath`；绝对路径（如 `D:/repos/api`）写入 `local_path`，优先于 `root_path + subpath`。保存时 `config::ensure_repo_dir` 自动创建缺失目录（多级一起建），路径已被普通文件占位则报错并不落盘。
-- 保存顺序：校验 → 建目录 → 原子落盘 → 通知工作线程重载；任一步失败都回滚内存并就地报错。
-- 删除只移除配置项，磁盘目录不动，需二次确认。
+扫描**只读**：不联网、不改工作区、不改 `.git`，只读目录结构和本地 `.git/config`。
 
+**扫描规则**
 
-## 5. 核心模块实现
+| 规则 | 说明 |
+|---|---|
+| 识别依据 | 目录里有 `.git`（目录＝普通仓库，文件＝worktree 或子模块） |
+| 停止下钻 | 认定一个仓库后不再进入它的子目录，避免子模块/嵌套路径 |
+| 深度上限 | 默认 4 层（`团队/分组/项目` 足够）；到上限会给出提示 |
+| 跳过目录 | 以 `.` 开头的目录（`.git`、`.github`、`.venv`、`.idea` …） |
+| 跳过依赖 | `node_modules`、`target`、`vendor`、`dist`、`build`、`obj`、`coverage`、`__pycache__`、`venv`、`pods`（大小写不敏感） |
+| 不跟随 | 符号链接 / junction：防目录环，也防扫描跑出根目录 |
 
-### 5.1 配置文件
+**结果分五类**，只有「可导入」能勾选：
+
+| 状态 | 含义 | 处理 |
+|---|---|---|
+| 可导入 | 有 remote，且地址格式受支持 | 勾选即可 |
+| 已在配置中 | 同一路径已有一条配置 | 跳过，无需重复添加 |
+| 无远程地址 | 仓库没有配置任何 remote | 先 `git remote add origin <url>`，再重扫 |
+| 远程地址不支持 | remote 是本地路径或私有协议 | 改成 `https://` / `ssh://` / `git@host:path` |
+| 裸仓库 / 无法读取 | 没有工作区 / libgit2 打不开 | 不导入，原因显示在行内 |
+
+**导入时做了什么**
+
+- `subpath` 写相对路径（如 `team/api`），换电脑只改根目录一行；
+- `id` 由目录名派生并自动去重（两个 `api` 会得到 `api`、`api-2`）；
+- `display_name` 取目录名，`default_branch` 取该仓库当前分支，`remote_name` 保留真实名字（不强制改成 origin）；
+- 勾选结果一次性追加并保存，失败整体回滚，原有配置一条不动。
+
+**为什么要你确认一次再落盘**：扫描是启发式的，命名习惯各不相同（比如某目录只是恰好被 `git init` 过）。直接写配置会让你在概览里突然多出一堆不认识的仓库，还是先看一眼更稳妥。
+
+---
+
+## 4. 认证与凭证
+
+### 4.1 凭证链：先自动，失败才问
+
+程序按固定顺序尝试认证，前面成功就不会打扰你：
+
+```
+SSH agent → SSH 私钥 → Git credential helper → 已保存的凭证（系统密钥环）→ 弹窗
+```
+
+弹窗只在**前面全部失败**时出现，填一次并勾「记住」后写入系统密钥环，下次同一 host 静默通过。
+
+### 4.2 认证 Profile：同一 host 多账号
+
+同一个 `github.com` 上既有公司账号又有个人账号时，用 Profile 区分：
 
 ```toml
-root_path = "/home/user/Code"
+[[auth.profiles]]
+id = "github-company"
+host = "github.com"
+protocol = "ssh"
+username = "git"
+credential_kind = "ssh_agent"
+```
+
+| `credential_kind` | 含义 |
+|---|---|
+| `ssh_agent` | 走 SSH agent（推荐；Windows 用 Git for Windows 自带的 ssh-agent） |
+| `ssh_key` | 指定私钥文件（路径写在 `public_key_path`，私钥内容永不进配置） |
+| `credential_helper` | 交给已配置的 Git credential helper |
+| `pat` | 用户名 + 个人访问令牌（Token 存密钥环） |
+| `username_password` | 用户名 + 密码（存密钥环） |
+
+仓库的 `auth_profile_id` 填哪个 Profile 的 `id`，就用哪套凭证。
+
+### 4.3 密钥环里存了什么
+
+- 服务名：`git-multi-manager`
+- 条目：`<host>:<用户名>`（Git 密码 / Token）、`ai:api_key`（AI 密钥）
+- 落点是操作系统凭据库：Windows 凭据管理器 / macOS Keychain / Linux Secret Service。
+
+**配置文件里永远不会出现密码、Token、私钥、API Key。**
+
+> Linux 无桌面密钥环（DBus 不可用）时，凭证只能留在内存：每次启动需要重新输入。
+
+---
+
+## 5. 日常操作
+
+先勾选仓库（不勾就点按钮，按钮是灰的），再点工具栏：
+
+| 按钮 | 做什么 | 不做什么 |
+|---|---|---|
+| **本地状态**（蓝底） | 只读本地 git 信息刷新列表，**不访问网络** | 不 Fetch、不改任何文件 |
+| Fetch | 拉取远程分支信息，更新领先/落后数字 | 不合并、不改工作区 |
+| 快进拉取 | 仅当能快进时更新本地分支（`ff_only`） | 分叉时**停手**并提示，绝不自动生成合并提交 |
+| 显式合并 | 把远程分支合进当前分支，冲突时进冲突窗口 | 不隐式执行、不自动丢弃任何一侧 |
+| 提交暂存 | 用**已暂存**内容创建提交（消息可手写或 AI 生成） | **不自动 `git add`**：没暂存就没有内容可提交 |
+| 推送 | 普通推送（非强制） | 不 Force、不自动 commit / merge；detached HEAD 直接拒绝 |
+| 取消任务 | 在仓库之间中止批量队列 | 不会中断正在进网络的那一次操作 |
+| 恢复预览 | 打开恢复窗口，列出每个仓库的目录状态 | 预览只读；只有「缺失」分类能 Clone |
+
+批量操作是**串行**的：一个仓库失败不影响后面继续，结束后状态汇总显示 总 / 成功 / 失败 / 冲突 / 取消 / 跳过。
+
+> 定时刷新（默认 60 秒）只做「本地状态」，绝不后台联网。可以在常规设置里改成 0 关闭。
+
+---
+
+## 6. 冲突处理
+
+### 6.1 自动三路合并
+
+「显式合并」时程序按 base（共同祖先）/ 本地 / 远程 做三路文本合并，**没有冲突的文件直接合完并暂存**，不打扰你。
+
+### 6.2 有冲突时
+
+弹出的窗口逐块处理：
+
+- 上方并排显示「本地 (ours)」与「远程 (theirs)」，中间是「共同祖先 (base)」参考；
+- 下方「合并结果（可编辑）」可直接改；
+- 每块可「接受左侧 / 接受右侧」，也可以手动编辑后标记完成；
+- 全部处理完写回文件并暂存，再继续合并。
+
+### 6.3 处理不了的情况
+
+二进制文件、符号链接、子模块等不适合文本合并的，窗口里只做提示，请用外部工具处理，**不会强行合并**。
+
+### 6.4 安全边界
+
+程序**不会**自动执行 `abort` / `reset` / `clean` / `checkout --force`。合并中、变基中这类中间状态只提示、不替你收拾——需要中止请回终端自行确认。
+
+---
+
+## 7. AI 生成提交信息
+
+默认**关闭**。开启步骤：
+
+1. 常规设置 → 勾「AI Commit」，填模型名与 endpoint（OpenAI 兼容接口）；
+2. 设置 → 高级 · TOML 下方填 API Key → 保存（进系统密钥环，不进配置）；
+3. 点「提交暂存」时，程序读取**已暂存**的 diff（超过 `max_diff_bytes` 会截断）生成 Conventional Commits 风格消息。
+
+安全与降级：
+
+- 发送前有确认窗口，明确列出即将发送的 diff，可取消；
+- diff 会做启发式脱敏（密钥、Token 等），但**不保证覆盖全部秘密**，敏感仓库请自行关闭 AI；
+- 超时 / 失败自动降级成模板消息（如 `chore: update N files`），不会卡住批量流程；
+- 生成结果可编辑，确认后才创建提交。
+
+---
+
+## 8. 设置中心
+
+### 8.1 仓库
+
+列表 + 新增 / 编辑 / 删除，见第 3 节。右上「从磁盘重新加载」可在手工改过 `config.toml` 后重新读取（不覆盖配置）。
+
+### 8.2 常规设置
+
+| 项 | 说明 |
+|---|---|
+| 仓库根目录 | 相对路径仓库都落在这里；换电脑只改这一项 |
+| 本地状态刷新间隔 | 秒；0 = 关闭定时刷新。只刷新本地状态，不联网 |
+| 拉取策略 | `ff_only`（默认，仅快进）/ `merge`（生成合并提交，冲突需确认） |
+| Fetch 清理失效远程分支 | 对应 `fetch --prune` |
+| AI Commit / endpoint / 模型 | 见第 7 节 |
+| 外观 | 黑夜 / 白天（切换即生效，见第 11 节） |
+
+改完点「保存并应用」：校验 → 写盘 → 工作线程按新配置重载。**外观是例外，选完立即生效。**
+
+### 8.3 认证 Profile
+
+只读表格：host、协议、用户名、凭证类型。需要新增或修改时走「高级 · TOML」，避免表单与文本两条写入路径互相覆盖。
+
+### 8.4 高级 · TOML
+
+整份配置原文。适合：批量加仓库、写表格覆盖不到的字段、从别处粘贴配置。
+
+- 点「校验并保存」：先解析 TOML，再跑完整校验，通过才写盘；
+- 校验不过会就地显示原因，**原文件不会被覆盖**；
+- 「恢复示例内容」只改编辑框里的文字，保存前不落盘。
+
+---
+
+## 9. 配置文件
+
+### 9.1 位置
+
+按顺序取**第一个存在**的 `config.toml`：
+
+1. exe 同级目录（绿色版默认）
+2. 当前工作目录
+
+都不存在时，在 exe 同级新建。日志与 journal 也在同一目录。
+
+### 9.2 结构
+
+```toml
+config_version = 2
+root_path = "D:/Code"
+status_refresh_seconds = 60
 
 [[repos]]
-id = "project-a"
-remote = "git@github.com:user/project-a.git"
-subpath = "work/project-a"
-branch = "main"
+id = "company-backend"
+display_name = "公司后端"
+remote_url = "git@github.com:company/backend.git"
+subpath = "Company/backend"        # 相对：root_path 下的多级子目录
+# local_path = "D:/repos/backend"  # 绝对：优先于 subpath，目录不存在会自动创建
+default_branch = "main"
+remote_name = "origin"
+auth_profile_id = "github-company"
+tags = ["company", "backend"]
+enabled = true
 
-[[repos]]
-id = "lib-b"
-remote = "https://gitlab.com/user/lib-b.git"
-subpath = "oss/lib-b"
-branch = "develop"
+[[auth.profiles]]
+id = "github-company"
+host = "github.com"
+protocol = "ssh"
+username = "git"
+credential_kind = "ssh_agent"
 
-[auth.domains]
-"github.com" = "your-username"
-"gitlab.com" = "your-username"
+[git]
+default_pull_strategy = "ff_only"
+fetch_prune = false
+auto_stash = false
+allow_force_push = false
+operation_timeout_seconds = 300
 
 [ai]
+enabled = false
 endpoint = "https://api.openai.com/v1/chat/completions"
 model = "gpt-4o-mini"
 max_diff_bytes = 8192
+require_send_confirmation = true
+redact_secrets = true
+
+[ui]
+theme = "dark"    # dark 黑夜（默认） / light 白天
 ```
 
-密码和 API Key 不出现于配置文件，全部存 keyring。
+### 9.3 字段速查
 
-### 5.2 凭证存储（keyring）
-
-```rust
-use keyring::Entry;
-
-const SERVICE: &str = "git-multi-manager";
-
-fn save_credential(domain: &str, username: &str, password: &str) -> Result<(), keyring::Error> {
-    Entry::new(SERVICE, &format!("{}:{}", domain, username))?.set_password(password)
-}
-
-fn load_credential(domain: &str, username: &str) -> Option<String> {
-    Entry::new(SERVICE, &format!("{}:{}", domain, username))
-        .ok()?.get_password().ok()
-}
-
-fn save_ai_key(key: &str) -> Result<(), keyring::Error> {
-    Entry::new(SERVICE, "ai:api_key")?.set_password(key)
-}
-```
-
-### 5.3 认证器构建
-
-```rust
-use auth_git2::GitAuthenticator;
-
-fn build_authenticator(config: &AppConfig, request_tx: Sender<AuthRequest>, response_rx: Receiver<AuthResponse>) -> GitAuthenticator {
-    let mut auth = GitAuthenticator::new_empty()
-        .try_ssh_agent(true)
-        .add_default_ssh_keys()
-        .try_credential_helper(true);
-
-    for (domain, username) in &config.auth.domains {
-        auth = auth.add_username(domain, username);
-        if let Some(password) = load_credential(domain, username) {
-            auth = auth.add_plaintext_credentials(domain, username, &password);
-        }
-    }
-
-    auth.prompt_username_password(true)
-        .set_prompter(Box::new(EguiPrompter { request_tx, response_rx }))
-}
-```
-
-认证顺序：SSH agent → SSH key → credential helper → keyring 注入的明文凭证 → egui 弹窗。keyring 有记录即静默通过。
-
-### 5.4 Prompter（仅必要时弹窗）
-
-```rust
-struct EguiPrompter {
-    request_tx: Sender<AuthRequest>,
-    response_rx: Receiver<AuthResponse>,
-}
-
-impl auth_git2::Prompter for EguiPrompter {
-    fn prompt_username_password(&mut self, url: &str, _: &git2::Config) -> Option<(String, String)> {
-        let domain = extract_domain(url);
-        self.request_tx.send(AuthRequest { domain: domain.clone(), url: url.into() }).ok()?;
-        match self.response_rx.recv() {
-            Ok(AuthResponse::Credentials { username, password }) => {
-                let _ = save_credential(&domain, &username, &password); // 自动持久化
-                Some((username, password))
-            }
-            _ => None,
-        }
-    }
-}
-```
-
-`&mut self` 签名保证同一时刻只有一个认证请求，与串行工作线程一致。
-
-### 5.5 三路合并与 base 获取
-
-```rust
-use threeway_merge::{merge_strings, MergeOptions};
-
-enum MergeOutcome {
-    AutoMerged,
-    Conflicts(Vec<ConflictBlock>),
-    Binary,
-}
-
-fn try_merge_file(repo: &git2::Repository, file_path: &str,
-                  ours_commit: &git2::Commit, theirs_commit: &git2::Commit)
-    -> Result<MergeOutcome, git2::Error> {
-    let ours_blob = get_blob_at(repo, ours_commit, file_path)?;
-    if ours_blob.content().contains(&0) {
-        return Ok(MergeOutcome::Binary);
-    }
-    let ours = read_blob_text(&ours_blob);
-    let theirs = read_blob_text(&get_blob_at(repo, theirs_commit, file_path)?);
-    let base = {
-        let base_oid = repo.merge_base(ours_commit.id(), theirs_commit.id())?;
-        let base_commit = repo.find_commit(base_oid)?;
-        match base_commit.tree()?.get_path(std::path::Path::new(file_path)) {
-            Ok(entry) => read_blob_text(&repo.find_blob(entry.id())?),
-            Err(_) => String::new(), // 新增文件
-        }
-    };
-
-    let result = merge_strings(&base, &ours, &theirs, &MergeOptions::default());
-    if result.conflicts == 0 {
-        write_and_stage(repo, file_path, &result.content)?;
-        Ok(MergeOutcome::AutoMerged)
-    } else {
-        Ok(MergeOutcome::Conflicts(parse_conflict_blocks(&result.content)))
-    }
-}
-```
-
-`parse_conflict_blocks` 解析标准冲突标记，产出每块的 `ours_text` / `theirs_text` / 位置，送入 egui 编辑器。
-
-### 5.6 AI Commit（超时 + 降级）
-
-```rust
-fn generate_commit_message(diff: &str, config: &AiConfig) -> Option<String> {
-    if diff.len() > config.max_diff_bytes { return None; }
-    let body = serde_json::json!({
-        "model": config.model,
-        "messages": [
-            {"role": "system", "content": "Generate a conventional commit message. Reply only with the message."},
-            {"role": "user", "content": diff}
-        ]
-    });
-    let resp = ureq::post(&config.endpoint)
-        .set("Authorization", &format!("Bearer {}", load_ai_key()?))
-        .timeout(Duration::from_secs(8))
-        .send_json(body).ok()?;
-    resp.into_json::<serde_json::Value>().ok()
-        .and_then(|v| v["choices"][0]["message"]["content"].as_str().map(String::from))
-}
-
-fn fallback_message(changed: &[String]) -> String {
-    format!("chore: update {} files", changed.len())
-}
-```
-
-### 5.7 冲突编辑器 UI
-
-```
-┌──────────────────────────────────────────────────┐
-│ 冲突 1/5: src/lib.rs  [<] [>]                     │
-├──────────────────────────────────────────────────┤
-│ 本地版本 (ours)        │ 远程版本 (theirs)         │
-│ ┌────────────────────┐ │ ┌──────────────────────┐ │
-│ │ fn foo() {         │ │ │ fn foo() {           │ │
-│ │   let x = 1;       │ │ │   let x = 2;         │ │
-│ │ }                  │ │ │ }                    │ │
-│ └────────────────────┘ │ └──────────────────────┘ │
-├──────────────────────────────────────────────────┤
-│ 合并结果（可编辑）                                 │
-│ ┌──────────────────────────────────────────────┐ │
-│ │ fn foo() {                                   │ │
-│ │   let x = /* 选择 */;                        │ │
-│ │ }                                            │ │
-│ └──────────────────────────────────────────────┘ │
-│ [接受左侧] [接受右侧] [手动编辑完成]               │
-└──────────────────────────────────────────────────┘
-```
-
-用户点击“接受左侧/右侧”替换对应块；“手动编辑完成”接受当前文本。全部块处理后写回文件并 `git add`。
-
-
-## 6. 平台适配
-
-| 平台 | 注意点 |
-|---|---|
-| **Windows** | `keyring` 需启用 `windows-native` feature；使用 Windows Credential Manager |
-| **macOS** | 需启用 `apple-native`；Keychain 自动可用，未签名 app 开发阶段可能每次询问 |
-| **Linux** | 需启用 `linux-native` 或 `sync-secret-service`；依赖 GNOME Keyring / KWallet（DBus）；无桌面环境时 `keyring` 返回错误，降级内存缓存 + 每次弹窗；编译需 `libxcb-render0-dev libxkbcommon-dev libssl-dev` |
-
-
-## 7. 开发阶段与验收标准
-
-| 阶段 | 内容 | 验收标准 |
+| 字段 | 必填 | 说明 |
 |---|---|---|
-| **P0** | 配置读写 + keyring 存取 + 仓库列表 UI | 域名凭证存入 keyring 后 clone 私有仓库不弹窗 |
-| **P1** | 单仓库 pull/push + 认证弹窗 | keyring 为空时弹窗，输入一次后自动保存，第二次静默通过 |
-| **P2** | 批量串行操作 + 进度 + 换电脑恢复 | 改 `root_path` 后一键创建目录并 clone 全部仓库；单仓库失败不中断队列 |
-| **P3** | 冲突检测 + 三路合并 + 冲突编辑器 | 文本冲突可逐块选择左/右/手动编辑，写回后 merge commit 成功；二进制文件标记为需手动处理 |
-| **P4** | AI commit + 降级 | AI 不可用时回退模板 message，不阻塞批量流程；用户可编辑确认 |
+| `config_version` | 是 | 当前为 `2`；更高版本会被拒绝加载，避免误改新结构 |
+| `root_path` | 是 | 相对路径仓库的父目录 |
+| `status_refresh_seconds` | 否 | 默认 60，0 关闭 |
+| `repos[].id` | 是 | 唯一，重复会报错 |
+| `repos[].remote_url` | 是 | 支持 ssh / https / http |
+| `repos[].subpath` | 二选一 | 相对路径，禁止 `..`、绝对路径、盘符、UNC |
+| `repos[].local_path` | 二选一 | 绝对路径，优先于 `subpath` |
+| `repos[].default_branch` | 否 | 默认 `main` |
+| `repos[].enabled` | 否 | 默认 `true` |
+| `repos[].tags` | 否 | 筛选用的自由标签 |
+| `ui.theme` | 否 | `dark` / `light`，其他值按 `dark` 处理并给警告 |
 
+**不要**在这里写密码、Token、私钥、API Key——写了也不会被使用，请存密钥环。
 
-## 8. 风险与规避清单
+### 9.4 手工改配置后
 
-| 风险 | 规避 |
+- 只改注释 / 加仓库：设置中心 →「从磁盘重新加载」即可生效；
+- 改完想校验：设置中心 →「高级 · TOML」→「校验并保存」。
+
+---
+
+## 10. 日志、恢复与安全边界
+
+### 10.1 日志
+
+底部日志区记录每次操作的结果，**已脱敏**：密码、Token、私钥、URL 中的内嵌凭证不会出现。按前缀上色，`清空` 只清界面显示。
+
+### 10.2 启动恢复提示
+
+如果上次有仓库停在 merge / rebase / cherry-pick / revert / bisect 中间状态，启动后会在列表上方提示。程序**只报告不处理**：请先确认该仓库是否真的需要继续或中止，再自行在终端决定。
+
+### 10.3 恢复预览（换电脑 / 目录被删）
+
+工具栏「恢复预览」列出每个仓库的目录状态：
+
+| 分类 | 含义 | 可 Clone |
+|---|---|---|
+| 缺失（可 Clone） | 目录不存在或不是 git 仓库 | ✅ |
+| 已存在且匹配 | 目录存在且 remote 对得上 | — |
+| Remote 不匹配 | 目录是别的仓库 | ❌ 不覆盖 |
+| 非 Git 目录 | 目录里有别的内容 | ❌ 不覆盖 |
+| 有本地修改 | 未提交改动，clone 会冲突 | ❌ 不覆盖 |
+| 路径无效 / 已禁用 | 配置问题 | — |
+
+勾选「缺失」的仓库后点「Clone 选中的缺失仓库」，会按配置创建目录并拉取。
+
+### 10.4 程序不会替你做的事
+
+- 不自动 `add` 全部文件（避免误提交垃圾）
+- 不 Force Push、不自动 stash、不自动 abort / reset / clean
+- 不在后台联网（Fetch / 推送只在你点击时发生）
+- 不删除磁盘上的仓库目录（删配置不影响文件）
+
+---
+
+## 11. 外观与字体
+
+- **白天 / 黑夜**：右上角按钮一键切换（显示的是"切过去"的那一项），立即生效并写回 `config.toml` 的 `[ui] theme`；常规设置里的「外观」下拉同样有效。默认黑夜。
+- **字号**：正文 15px、说明与表头 13.5px、徽章小标签 12.5px；日志等宽字体 14px。
+- **字体**：内置 PingFang（约 10.5MB），目标机器**不需要装中文字体**；内置不可用时回退系统字体（Windows 微软雅黑 → 等线 → 黑体 → 宋体；macOS PingFang；Linux Noto CJK / 文泉驿）。
+- **对比度**：两套配色都按可读性下限校过（正文/表头/次要文字与三种底色、语义色与其底块），并写成了单元测试，改色板不会悄悄变糊。
+
+---
+
+## 12. 常见问题
+
+| 现象 | 原因与处理 |
 |---|---|
-| 在 UI 线程做 Git 操作导致卡死 | 所有 Git 调用走工作线程，含 `status()` |
-| 跨线程共享 `git2::Repository` | 对象仅存在于工作线程，用完即弃 |
-| 在 `Prompter` 回调里调用 egui API | 回调只发 channel，egui 非线程安全 |
-| 对二进制文件做 `merge_strings` | 检测 `\0` 字节，标记 `BinaryConflict` 跳过 |
-| 认证弹窗密码明文显示 | `TextEdit::password(true)` |
-| 批量操作重复触发 | `is_working` 标志 + 按钮禁用 |
-| 密码写入配置文件或日志 | 仅存 keyring，配置文件不含密码/Key |
-| `keyring` 默认 feature 为空导致凭证丢失 | 显式启用三平台后端 feature |
-| AI 请求无超时阻塞批量 | 8 秒超时 + 模板降级 + 用户可跳过 |
-| 大文件文本编辑卡顿 | 限制同时渲染行数，超大文件折叠显示 |
+| 标题栏中文正常、界面里全是方框 | 内置字体加载失败（极少数环境）。检查 exe 是否被完整解压；报告里附 `VERSION.txt` 便于排查 |
+| 点了「提交暂存」说没有内容 | 程序不自动 `git add`。先在仓库里暂存改动，再点提交 |
+| 「快进拉取」提示分叉 | `ff_only` 策略下分叉就停手。改用「显式合并」，或到终端自行 rebase |
+| 推送被拒绝（non-fast-forward） | 远程有新提交。先 Fetch + 合并/拉取，再推送；本工具不 Force |
+| 每次启动都弹认证 | 凭证没能写入密钥环：Linux 无桌面密钥环、或勾选「记住」时保存失败。看日志区的错误行 |
+| 添加仓库提示"路径已被文件占用" | 目标路径上有个同名普通文件，先改名或换路径 |
+| 提示"仓库 A 与 B 路径互相嵌套" | 两个仓库目录存在包含关系，工作区会互相干扰；改成平级目录 |
+| 列表数字一直不变 | 领先/落后基于最近一次 Fetch；点 Fetch 更新，或看「最近 Fetch」列 |
+| 配置改坏了打不开 | 程序不会覆盖坏文件，会直接进「高级 · TOML」，就地修好再保存 |
+| 窗口太小、列被挤住 | 表格支持横向滚动；也可拉大窗口，最小尺寸 960×600 |
+| 想彻底重置 | 关闭程序，删掉 `config.toml` 后重启，会生成默认配置（密钥环里的凭证需单独在系统凭据管理里删） |
 
+---
 
-## 9. 完整认证流程（端到端）
+## 附录 A：文件与数据位置
 
-```
-工作线程处理仓库 A（私有仓库）：
-  → 构建认证器：SSH agent 失败 → SSH key 失败 → credential helper 失败
-  → keyring 无记录（首次）
-  → 触发 EguiPrompter：发送 AuthRequired 事件，阻塞等待
-UI 线程：
-  → 弹出认证框，用户输入用户名+密码
-  → 发送 AuthResponse，关闭弹窗
-工作线程：
-  → 收到凭证，存入 keyring，认证继续，操作完成
-下次同一域名仓库 B：
-  → keyring 有记录 → add_plaintext_credentials 注入
-  → 认证静默通过，不弹窗
-```
+| 文件 | 位置 | 说明 |
+|---|---|---|
+| `config.toml` | exe 同级（或当前目录） | 唯一配置来源，可备份、可随程序分发 |
+| `config.toml.bak*` | 同上 | 保存前的自动备份（轮转） |
+| `git-multi-manager.journal.jsonl` | 同上 | 操作流水，用于异常后判断上次做了什么；可删，删除只是丢历史 |
+| 凭证 | 系统密钥环 | `git-multi-manager` 服务下按 `<host>:<用户名>`、`ai:api_key` 存放 |
 
-## 10. 构建与打包
+## 附录 B：从源码构建（开发者）
 
-### 10.1 前置条件
-
-| 平台 | 需要 |
-|---|---|
-| Windows | Rust（rustup）+ **Visual Studio 2022 Build Tools 或 VS，勾选「使用 C++ 的桌面开发」**（提供 `link.exe`）。MinGW 不适用 MSVC 目标 |
-| Linux | Rust + `libxkbcommon-dev libxcb-render0-dev libssl-dev` |
-| macOS | Rust + Xcode Command Line Tools |
-
-### 10.2 一键打包
-
-**Windows** —— 双击项目根目录的 `build.bat`，或在终端执行：
+前置条件：Rust（rustup）；Windows 需安装 Visual Studio 2022 生成工具并勾选「使用 C++ 的桌面开发」（提供 `link.exe`）。
 
 ```bat
-build.bat                        :: release + 单元测试 + zip
+build.bat                          :: release + 单元测试 + zip
 build.bat -Profile debug -SkipTests -NoZip
-build.bat -CheckOnly             :: 只检查工具链与链接器，不编译
+build.bat -CheckOnly               :: 只检查工具链与链接器
+build.bat -StaticCrt               :: 静态链接 CRT，产物不依赖 VC++ 运行库
 ```
 
-**Linux / macOS** ——
+Linux / macOS 用 `./scripts/build.sh`（支持 `NO_TESTS=1`、`NO_ARCHIVE=1`）。脚本会定位 cargo、准备链接器环境、编译并跑测试、整理 `dist/` 并压缩，最后打印 exe 体积与 zip 的 SHA256。
 
-```bash
-./scripts/build.sh               # release + 单元测试 + tar.gz
-./scripts/build.sh debug
-NO_TESTS=1 NO_ARCHIVE=1 ./scripts/build.sh
-```
+其他细节：
 
-脚本做四件事：定位 cargo → 准备链接器环境（Windows 上自动用 `vswhere` + DevShell 导入 MSVC 环境，失败回退 `vsdevcmd.bat`）→ 编译并跑测试 → 整理产物并压缩。
-
-### 10.3 参数
-
-| 参数（PowerShell） | 环境变量（sh） | 说明 |
-|---|---|---|
-| `-Profile release\|debug` | 第 1 个位置参数 | 默认 `release` |
-| `-Target <triple>` | — | 交叉编译目标，默认 `rustc -vV` 的 host |
-| `-Clean` | — | 编译前 `cargo clean` |
-| `-SkipTests` | `NO_TESTS=1` | 跳过 `cargo test` |
-| `-NoZip` | `NO_ARCHIVE=1` | 只整理目录，不压缩 |
-| `-CheckOnly` | — | 仅自检环境，退出码 0 表示可编译 |
-| `-Open` | — | 结束后打开 `dist` 目录 |
-| `-StaticCrt` | — | 静态链接 C 运行时，产物不再依赖 `VCRUNTIME140.dll`（代价：下次构建全量重编） |
-
-### 10.4 产物
-
-```
-dist/
-├── git-multi-manager-1.0.0-windows-x64/
-│   ├── git-multi-manager.exe      # strip + LTO 的 release 二进制
-│   ├── config.toml.example        # 首次运行改 root_path 即可
-│   ├── README.md
-│   └── VERSION.txt                # 版本 / commit / target / rustc / 构建时间
-└── git-multi-manager-1.0.0-windows-x64.zip
-```
-
-脚本结束会打印 exe 体积、commit（含 `-dirty` 标记）与 zip 的 SHA256，便于分发核对。
-
-### 10.5 运行时依赖
-
-默认构建导入的是系统 DLL 加 `VCRUNTIME140.dll`（VC++ 2015-2022 运行时，常见但非系统自带）。
-
-- 目标机器已装 VC++ Redistributable 或本身装有 Visual Studio：直接运行即可。
-- 需要真正做到单文件免安装：用 `build.bat -StaticCrt` 重新打包，产物的导入表不再包含 `VCRUNTIME140.dll`。
-
-### 10.6 常见失败
-
-| 现象 | 原因 / 处理 |
-|---|---|
-| `link.exe not found` / 大量 `LNK2019` | 未装 C++ 工作负载，或当前终端没有 MSVC 环境。跑 `build.bat -CheckOnly` 确认；按提示安装 Build Tools |
-| `cargo not found` | 终端 PATH 未刷新。脚本会自动尝试 `%USERPROFILE%\.cargo\bin`；仍失败请重开终端 |
-| `keyring` 相关 `dbus` / `secret-service` 错误（Linux） | 缺 `libssl-dev` 或桌面密钥环。无桌面环境时降级为内存缓存 + 每次弹窗 |
-| `error: the lock file needs to be updated` | 依赖有变动。先执行 `cargo update` 并提交 `Cargo.lock`，再打包（脚本带 `--locked`） |
-
-### 10.7 界面字体（中文显示）
-
-egui 内置字体不含汉字，不注入则界面全是方框。程序**编译期内置**
-`assets/fonts/PingFang-Regular.ttf`（PingFang SC Regular，约 10.5MB），与 exe 一起分发，
-目标机器无需安装中文字体；只有内置数据不可用时才回退读取系统字体
-（Windows：`msyh.ttc` → `Deng.ttf` → `simhei.ttf` → `simsun.ttc`；macOS：PingFang；
-Linux：Noto CJK / 文泉驿）。
-
-- 体积：exe 约 19MB（代码 8.7MB + 字体 10.5MB）。sfnt 是已压缩的字形数据，zip 省不下多少。
-- 想瘦身：换更小的子集字体，或删掉 `src/fonts.rs` 里的 `include_bytes!` 只走系统字体
-  （此时目标机器必须自带中文字体）。
-- 许可：PingFang 是苹果的系统字体，对外分发前请自行确认授权。
+- 源码结构：`src/` 下按职责分模块（`ui` / `worker` / `gitops` / `config` / `safety` / `journal` / `auth` / `credentials` / `theme` / `fonts` …）；工作线程单线程串行执行 git 操作，UI 线程只画界面。
+- 测试：`cargo test`（含配置校验、路径穿越、三路合并解析、脱敏、色板对比度、字体字形覆盖等用例）。
+- 字体许可：内置 PingFang 为苹果系统字体，**对外分发前请自行确认授权**；可换成 OFL 授权的思源黑体 / Noto Sans CJK SC，体积相近。

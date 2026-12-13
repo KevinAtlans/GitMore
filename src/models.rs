@@ -28,6 +28,9 @@ pub struct AppConfig {
     pub git: GitConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    /// 界面偏好。放在配置文件里而不是单独的状态文件，换电脑带一份配置就够。
+    #[serde(default)]
+    pub ui: UiConfig,
 }
 
 fn default_config_version() -> u32 {
@@ -48,6 +51,7 @@ impl Default for AppConfig {
             auth: AuthConfig::default(),
             git: GitConfig::default(),
             ai: AiConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -143,6 +147,47 @@ impl RepoConfig {
     pub fn label(&self) -> &str {
         self.display_name.as_deref().unwrap_or(&self.id)
     }
+}
+
+/// 名称 → 稳定 id。保留 Unicode 字母（中文仓库名可用），其余压缩成单个 `-`。
+///
+/// 放在 models 而不是 UI：手工新增仓库与根目录扫描导入都要生成 id，
+/// 两处各写一份必然出现「同一个目录扫两次得到不同 id」。
+pub fn slug_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if ch.is_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "repo".into()
+    } else {
+        trimmed
+    }
+}
+
+/// id 在同一份配置里必须唯一：重复会让状态映射与日志张冠李戴。
+pub fn unique_id(base: &str, repos: &[RepoConfig]) -> String {
+    if !repos.iter().any(|r| r.id == base) {
+        return base.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{}-{}", base, n);
+        if !repos.iter().any(|r| r.id == candidate) {
+            return candidate;
+        }
+    }
+    format!("{}-{}", base, repos.len() + 1)
 }
 
 /// Git 全局策略。V2 默认 ff_only；危险开关默认关闭且不被 UI 暴露。
@@ -249,6 +294,26 @@ fn default_model() -> String {
 }
 fn default_max_diff_bytes() -> usize {
     8192
+}
+
+/// 界面偏好。与业务配置分开成表，避免混在仓库段里难读。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiConfig {
+    /// 外观："dark"（默认）或 "light"。无法识别的值按 dark 处理并给一条警告。
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: default_theme(),
+        }
+    }
 }
 
 /// Git 进行中的操作状态。启动时依据 Git 元数据识别，不猜测。

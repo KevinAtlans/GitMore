@@ -144,6 +144,16 @@ pub fn validate(config: &AppConfig) -> Validation {
         v.errors.push("root_path 不能为空".into());
     }
 
+    // 外观值写错不该拦住保存（退化成黑夜即可），但要给出提示，避免用户
+    // 在配置文件里改半天却看不出为什么没生效。
+    let theme = config.ui.theme.trim().to_ascii_lowercase();
+    if theme != "dark" && theme != "light" {
+        v.warnings.push(format!(
+            "[ui] theme = \"{}\" 无法识别，按黑夜处理（可选 dark / light）",
+            config.ui.theme
+        ));
+    }
+
     let mut ids = std::collections::BTreeSet::new();
     let mut paths: Vec<(String, PathBuf)> = Vec::new();
 
@@ -453,6 +463,10 @@ model = "gpt-4o-mini"
 max_diff_bytes = 8192
 require_send_confirmation = true
 redact_secrets = true
+
+[ui]
+# 外观：dark（黑夜，默认）/ light（白天）。界面右上角按钮可直接切换并写回这里。
+theme = "dark"
 "#
     .to_string()
 }
@@ -532,6 +546,35 @@ mod tests {
             subpath: subpath.into(),
             ..Default::default()
         }
+    }
+
+    /// 示例配置必须能被解析，且外观默认黑夜；改成白天后经序列化往返仍是白天。
+    #[test]
+    fn example_config_roundtrips_with_theme() {
+        let mut config: AppConfig =
+            toml::from_str(&example_text()).expect("示例配置必须能解析");
+        assert_eq!(config.ui.theme, "dark", "示例配置应默认黑夜");
+        assert!(validate(&config).ok(), "示例配置应当通过校验");
+
+        config.ui.theme = "light".into();
+        let text = toml::to_string_pretty(&config).expect("序列化配置");
+        let back: AppConfig = toml::from_str(&text).expect("回读配置");
+        assert_eq!(back.ui.theme, "light");
+    }
+
+    /// 外观值写错只警告不拦保存，否则用户为了换个配色得先修好别的字段。
+    #[test]
+    fn unknown_theme_warns_but_keeps_config_valid() {
+        let mut config = AppConfig::default();
+        config.root_path = "/code".into();
+        config.ui.theme = "dusk".into();
+        let v = validate(&config);
+        assert!(v.ok(), "外观值非法不应阻断保存");
+        assert!(
+            v.warnings.iter().any(|w| w.contains("theme")),
+            "缺少外观警告: {:?}",
+            v.warnings
+        );
     }
 
     #[test]

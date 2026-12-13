@@ -62,3 +62,6 @@ model = "gpt-4o-mini"
 max_diff_bytes = 8192
 require_send_confirmation = true    # 发送 diff 前必须确认
 redact_secrets = true               # 启发式脱敏，不保证覆盖全部秘密
+
+[ui]
+theme = "dark"                      # 外观：dark（黑夜，默认）/ light（白天）；界面右上角可一键切换
