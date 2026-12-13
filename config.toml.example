@@ -1,0 +1,64 @@
+# Git 多仓库管理工具 V2 示例配置
+# 用法：复制为 config.toml（与可执行文件同目录，或当前工作目录）。
+# 换电脑后只需修改 root_path，然后在界面点「恢复预览」→ 选中「缺失」项 Clone。
+# 密码 / PAT / 私钥 / API Key 一律不写在这里，全部存入系统密钥环。
+
+config_version = 2
+root_path = "C:/Code"
+status_refresh_seconds = 60
+
+[[repos]]
+id = "company-backend"
+display_name = "Company Backend"
+remote_url = "git@github.com:company/backend.git"
+subpath = "Company/backend"
+# local_path 可选：填绝对路径则优先于 subpath，适合把不同内容放到不同盘/不同父目录。
+# 目录不存在时由界面「仓库管理」保存时自动创建。
+# local_path = "D:/repos/backend"
+default_branch = "main"
+remote_name = "origin"
+auth_profile_id = "github-company"
+tags = ["company", "backend"]
+enabled = true
+
+[[repos]]
+id = "personal-tools"
+remote_url = "https://github.com/example/tools.git"
+subpath = "Personal/tools"
+default_branch = "main"
+enabled = true
+
+# 同一 host 可配多个 Profile，凭证键含 profile_id，不会串号。
+[[auth.profiles]]
+id = "github-company"
+host = "github.com"
+protocol = "ssh"
+username = "git"
+credential_kind = "ssh_agent"
+
+[[auth.profiles]]
+id = "github-personal"
+host = "github.com"
+protocol = "https"
+username = "example"
+credential_kind = "pat"
+
+# V1 的域名映射仍兼容，但推荐上面的 Profile 以支持同 host 多账号。
+[auth.domains]
+"github.com" = "example"
+"gitlab.com" = "your-username"
+
+[git]
+default_pull_strategy = "ff_only"   # 分叉时停止并提示，绝不自动合并
+fetch_prune = false
+auto_stash = false                  # V2 永不自动 Stash
+allow_force_push = false            # V2 永不 Force Push
+operation_timeout_seconds = 300
+
+[ai]
+enabled = false                     # AI 为可选功能，默认关闭
+endpoint = "https://api.openai.com/v1/chat/completions"
+model = "gpt-4o-mini"
+max_diff_bytes = 8192
+require_send_confirmation = true    # 发送 diff 前必须确认
+redact_secrets = true               # 启发式脱敏，不保证覆盖全部秘密
